@@ -19,6 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -38,7 +39,8 @@ def local_ipv4_addresses():
     if sys.platform == "win32":
         # getaddrinfo can miss freshly added adapters; ipconfig never does.
         try:
-            out = subprocess.run(["ipconfig"], capture_output=True, text=True).stdout
+            out = subprocess.run(["ipconfig"], capture_output=True, text=True,
+                                 creationflags=subprocess.CREATE_NO_WINDOW).stdout
             for line in out.splitlines():
                 if "IPv4" in line and ":" in line:
                     addrs.add(line.rsplit(":", 1)[1].strip())
@@ -234,6 +236,14 @@ def make_handler(folder: Path):
             self._send_text(201, dest.name)
 
     return Handler
+
+
+def start_server(folder: Path, host: str, port: int) -> ThreadingHTTPServer:
+    """Create a server for `folder` and run it on a background thread."""
+    folder.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer((host, port), make_handler(folder))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 def main():
