@@ -36,6 +36,21 @@ from the PC or upload files to it.
 
 Allow Python through Windows Firewall on **private** networks if Windows asks.
 
+## Start automatically when the iPhone connects
+
+```
+python autostart.py --install            # or: --install D:\Shared --port 8000
+```
+
+This starts a background watcher now and at every login (via a shortcut in
+the Startup folder; no admin rights needed). Whenever the iPhone's USB
+hotspot link appears, it starts the server and shows a Windows notification
+with the address to open in Safari. Unplugging stops the server.
+
+- Activity is logged to `autostart.log` next to the script.
+- `python autostart.py --uninstall` removes it from startup.
+- `python autostart.py` runs the watcher in the current window, for debugging.
+
 ## Options
 
 | Flag | Default | Purpose |
