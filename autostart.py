@@ -1,13 +1,17 @@
-"""Start the transfer server automatically whenever an iPhone is connected.
+"""Sync a PC folder with the iPhone automatically whenever it's plugged in.
 
-Runs quietly in the background, polling for the iPhone's Personal Hotspot USB
-link. When it appears the server starts on it and a Windows notification shows
-the address to open in Safari; when the cable is unplugged the server stops.
+Runs quietly in the background. When an iPhone is connected by USB, the PC
+folder is synced both ways with a "PC Transfer" folder that shows up in the
+iPhone's Files app (On My iPhone > <app> > PC Transfer). While the phone stays
+plugged in, it re-syncs every few seconds. Only Apple's own USB driver is used:
+no hotspot, mobile data, Wi-Fi or internet.
 
 Usage:
-    python autostart.py --install [folder] [--port 8000]   start now + at every login
-    python autostart.py --uninstall                        stop starting at login
-    python autostart.py [folder] [--port 8000]             run the watcher in this window
+    python autostart.py --install [folder] [--app ID]   run now + at every login
+    python autostart.py --uninstall                     stop it and remove from login
+    python autostart.py --once [folder] [--app ID]      sync once now and exit
+    python autostart.py --list-apps                     apps that can hold the folder
+    python autostart.py [folder] [--app ID]             run the watcher in this window
 """
 
 import argparse
@@ -19,12 +23,14 @@ import sys
 import time
 from pathlib import Path
 
-import transfer
+import apple_usb
+import sync
 
 APP_NAME = "PC iPhone Transfer"
 HERE = Path(__file__).resolve().parent
 LOG_FILE = HERE / "autostart.log"
 POLL_SECONDS = 3
+RESYNC_SECONDS = 10
 STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
 SHORTCUT = STARTUP_DIR / f"{APP_NAME}.lnk"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -62,28 +68,103 @@ $app = '{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\power
         log.warning("notification failed: %s", exc)
 
 
-def watch(folder: Path, port: int):
-    server = None
-    host = None
-    log.info("watching for iPhone USB link; sharing %s", folder)
+def describe(result: sync.Result):
+    lines = [result.summary()]
+    lines.append(f"On My iPhone > {result.app_name} > PC Transfer")
+    return "\n".join(lines)
+
+
+def watch(folder: Path, app=None):
+    log.info("watching for iPhone over USB; sharing %s", folder)
+    connected = None        # udid of the phone we've synced with this session
+    last_sync = 0.0
+    problem = None          # last error shown to the user for this connection
+    service_down = False
     while True:
-        found = transfer.find_iphone_link_address()
-        if found != host and server:
-            log.info("iPhone link gone (%s); stopping server", host)
-            server.shutdown()
-            server.server_close()
-            server, host = None, None
-        if found and not server:
+        try:
+            devices = apple_usb.list_devices()
+            service_down = False
+        except OSError:
+            if not service_down:
+                log.warning("Apple Mobile Device Service not reachable; is the Apple Devices app installed?")
+                service_down = True
+            time.sleep(10)
+            continue
+
+        if not devices:
+            if connected:
+                log.info("iPhone disconnected")
+            connected, problem = None, None
+            time.sleep(POLL_SECONDS)
+            continue
+
+        device_id, udid = devices[0]
+        first = connected != udid
+        if first or time.monotonic() - last_sync >= RESYNC_SECONDS:
             try:
-                server = transfer.start_server(folder, found, port)
-                host = found
-                url = f"http://{found}:{port}"
-                log.info("iPhone connected; serving at %s", url)
-                notify("iPhone connected", f"Open {url} in Safari")
-            except OSError as exc:
-                # The adapter can take a moment to accept binds; retry next poll.
-                log.warning("could not start on %s:%s: %s", found, port, exc)
+                result = sync.sync_device(device_id, udid, folder, app)
+                last_sync = time.monotonic()
+                if first:
+                    log.info("iPhone connected; %s", result.summary())
+                    notify("iPhone synced", describe(result))
+                elif result.changed:
+                    log.info("%s", result.summary())
+                    notify("iPhone synced", describe(result))
+                connected, problem = udid, None
+            except (apple_usb.DeviceError, OSError) as exc:
+                msg = str(exc)
+                if msg != problem:
+                    log.warning("sync failed: %s", msg)
+                    if isinstance(exc, apple_usb.DeviceError):
+                        notify("iPhone not synced", msg[:200])
+                    problem = msg
         time.sleep(POLL_SECONDS)
+
+
+def sync_once(folder: Path, app=None):
+    devices = apple_usb.list_devices()
+    if not devices:
+        sys.exit("No iPhone connected by USB.")
+    result = sync.sync_device(*devices[0], folder, app)
+    print(describe(result))
+    for rel in result.to_phone:
+        print(f"  -> iPhone  {rel}")
+    for rel in result.to_pc:
+        print(f"  <- iPhone  {rel}")
+    for rel in result.errors:
+        print(f"  failed    {rel}")
+
+
+def list_apps():
+    devices = apple_usb.list_devices()
+    if not devices:
+        sys.exit("No iPhone connected by USB.")
+    lockdown = apple_usb.Lockdown(*devices[0])
+    try:
+        apps = apple_usb.file_sharing_apps(lockdown)
+    finally:
+        lockdown.close()
+    try:
+        default = sync.choose_app(apps)[0]
+    except apple_usb.DeviceError:
+        default = None
+    for bundle, name in sorted(apps.items(), key=lambda kv: kv[1].lower()):
+        print(f"{'*' if bundle == default else ' '} {name:<30} {bundle}")
+    print("\n* = used by default. Choose another with --app <ID>.")
+
+
+def stop_running_watchers():
+    """End background watchers started from this folder (not this process)."""
+    script = HERE / "autostart.py"
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -like '*{str(script).replace(chr(39), chr(39) * 2)}*' "
+        f"-and $_.ProcessId -ne {os.getpid()} }} | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }"
+    )
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                         capture_output=True, text=True, creationflags=NO_WINDOW).stdout
+    return [line for line in out.split() if line.strip()]
 
 
 def pythonw():
@@ -92,10 +173,11 @@ def pythonw():
     return candidate if candidate.exists() else exe
 
 
-def install(folder: Path, port: int):
+def install(folder: Path, app=None):
     if sys.platform != "win32":
         sys.exit("--install is only supported on Windows.")
-    args = f'"{HERE / "autostart.py"}" "{folder}" --port {port}'
+    extra = f' --app "{app}"' if app else ""
+    args = f'"{HERE / "autostart.py"}" "{folder}"{extra}'
     esc = lambda s: str(s).replace("'", "''")
     script = (
         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{esc(SHORTCUT)}');"
@@ -108,12 +190,13 @@ def install(folder: Path, port: int):
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                    check=True, creationflags=NO_WINDOW)
     print(f"Installed: watcher will start at every login ({SHORTCUT}).")
-    # Start it now too, detached and windowless.
-    subprocess.Popen([str(pythonw()), str(HERE / "autostart.py"), str(folder), "--port", str(port)],
-                     cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS,
+    if stop_running_watchers():
+        print("Replaced the watcher that was already running.")
+    cmd = [str(pythonw()), str(HERE / "autostart.py"), str(folder)] + (["--app", app] if app else [])
+    subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS,
                      close_fds=True)
-    print("Watcher started. Plug in the iPhone with Personal Hotspot on.")
-    print(f"Sharing: {folder}\nLog: {LOG_FILE}")
+    print("Watcher started. Plug in the iPhone (unlocked) to sync.")
+    print(f"PC folder: {folder}\nLog: {LOG_FILE}")
 
 
 def uninstall():
@@ -122,23 +205,25 @@ def uninstall():
         print("Removed from login startup.")
     else:
         print("Not installed at login.")
-    print("A watcher that is already running keeps going until you sign out,")
-    print("or end 'pythonw.exe' running autostart.py in Task Manager.")
+    if stop_running_watchers():
+        print("Stopped the running watcher.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("folder", nargs="?", default=str(HERE / "share"),
-                        help="folder to share (default: ./share next to this script)")
-    parser.add_argument("--port", type=int, default=8000)
+                        help="PC folder to sync (default: ./share next to this script)")
+    parser.add_argument("--app", help="bundle ID of the iPhone app to sync into (see --list-apps)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="run now and at every login")
-    group.add_argument("--uninstall", action="store_true", help="stop running at login")
+    group.add_argument("--uninstall", action="store_true", help="stop and remove from login")
+    group.add_argument("--once", action="store_true", help="sync once and exit")
+    group.add_argument("--list-apps", action="store_true", help="list usable iPhone apps")
     args = parser.parse_args()
     folder = Path(args.folder).resolve()
 
     if args.install:
-        return install(folder, args.port)
+        return install(folder, args.app)
     if args.uninstall:
         return uninstall()
 
@@ -147,14 +232,16 @@ def main():
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.list_apps:
+        return list_apps()
+    if args.once:
+        return sync_once(folder, args.app)
     if not acquire_single_instance():
         log.info("another watcher is already running; exiting")
         return
-    # The HTTP handler logs requests to stdout, which doesn't exist under pythonw.
-    if sys.stdout is None:
-        sys.stdout = sys.stderr = open(os.devnull, "w")
     try:
-        watch(folder, args.port)
+        watch(folder, args.app)
     except KeyboardInterrupt:
         log.info("stopped")
 

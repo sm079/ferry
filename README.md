@@ -1,23 +1,61 @@
 # pc-iphone-transfer
 
 Move files between a Windows PC and an iPhone over a USB cable. Nothing to
-install on the phone, no accounts, and no internet. It's a single Python
-script that uses only the standard library.
+install on the phone, no accounts, and no internet. Python standard library only.
 
-## How it works
+Two ways to use it:
+
+- **Automatic cable sync** (`autostart.py`): plug in the phone and a folder
+  syncs both ways. See below.
+- **Browser transfer** (`transfer.py`): a page you open in Safari, over the
+  iPhone's USB Personal Hotspot (needs mobile data on to enable) or Wi-Fi.
+
+## Sync automatically over the cable (no hotspot needed)
+
+`autostart.py` talks to the iPhone directly over USB through Apple's own
+driver, the same way the Apple Devices app does. It needs no hotspot, mobile
+data, Wi-Fi or internet.
+
+```
+python autostart.py --install            # run now and at every login
+```
+
+Whenever the iPhone is plugged in (and has trusted this PC), the PC folder
+`share/` is synced both ways with **On My iPhone > <app> > PC Transfer** in
+the Files app, and a Windows notification says what moved. While the phone
+stays plugged in, it re-syncs every few seconds.
+
+- **Which app:** iOS only lets the PC write into an app's own folder, so the
+  sync folder lives inside an app that exposes its files in Files. Apple's free
+  Pages, Numbers or Keynote are used if installed, otherwise a file-manager app
+  like ZArchiver. `python autostart.py --list-apps` shows the options, and
+  `--app <ID>` picks one.
+- **Sync rules:** new files are copied to the other side; if a file changed on
+  both, the newer one wins. Nothing is ever deleted: a file you delete on one
+  side stays deleted there and isn't copied back.
+- `python autostart.py --once` syncs once and exits.
+- `python autostart.py --uninstall` stops the watcher and removes it from startup.
+- Activity is logged to `autostart.log`.
+
+The first time, unlock the iPhone and tap **Trust** when you plug it in (or
+open the Apple Devices app once) so the PC is paired.
+
+## Browser transfer (`transfer.py`)
+
+### How it works
 
 With the iPhone plugged in and **Personal Hotspot** turned on, iOS creates a
 private network link over the cable (the phone is `172.20.10.1`). The script
 serves a small web page on that link only. In Safari you can download files
 from the PC or upload files to it.
 
-## Requirements
+### Requirements
 
 - Python 3.8+
 - Apple's iPhone USB driver, which comes with the **Apple Devices** app or iTunes
 - Personal Hotspot available on the iPhone (some carriers or SIM-less phones hide it)
 
-## Usage
+### Usage
 
 1. Plug in the iPhone, unlock it and tap **Trust** if asked.
 2. On the iPhone: **Settings > Personal Hotspot > Allow Others to Join**.
@@ -36,22 +74,7 @@ from the PC or upload files to it.
 
 Allow Python through Windows Firewall on **private** networks if Windows asks.
 
-## Start automatically when the iPhone connects
-
-```
-python autostart.py --install            # or: --install D:\Shared --port 8000
-```
-
-This starts a background watcher now and at every login (via a shortcut in
-the Startup folder; no admin rights needed). Whenever the iPhone's USB
-hotspot link appears, it starts the server and shows a Windows notification
-with the address to open in Safari. Unplugging stops the server.
-
-- Activity is logged to `autostart.log` next to the script.
-- `python autostart.py --uninstall` removes it from startup.
-- `python autostart.py` runs the watcher in the current window, for debugging.
-
-## Options
+### Options
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
