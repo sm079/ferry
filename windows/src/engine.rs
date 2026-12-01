@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -25,6 +26,7 @@ enum Phase {
 
 struct Running {
     server: WifiServer,
+    _watcher: Option<::notify::RecommendedWatcher>,
     announcer: Option<Announcer>,
     stop: Arc<AtomicBool>,
 }
@@ -113,10 +115,12 @@ impl Engine {
         };
         let announcer = Announcer::start(&self.pc_name, server.port, PROTOCOL_VERSION);
         let stop = Arc::new(AtomicBool::new(false));
-        let (hub, flag) = (self.hub.clone(), stop.clone());
-        thread::spawn(move || cable::watch(folder, hub, flag));
+        let (changes, pc_changes) = mpsc::channel();
+        let watcher = watch_folder(&root, changes);
+        let (hub, flag, name) = (self.hub.clone(), stop.clone(), self.pc_name.clone());
+        thread::spawn(move || cable::watch(folder, hub, name, pc_changes, flag));
         log::info!("syncing {} as {:?}", root.display(), self.pc_name);
-        *running = Some(Running { server, announcer, stop });
+        *running = Some(Running { server, _watcher: watcher, announcer, stop });
         self.set_phase(Phase::Running);
     }
 
@@ -162,4 +166,28 @@ impl Engine {
             }
         }
     }
+}
+
+/// Tells the cable sync when something in the PC folder changes, so it syncs at once instead of
+/// at its next check. Ferry's own files (.ferry) and unfinished copies (.part) don't count.
+fn watch_folder(root: &Path, changes: mpsc::Sender<()>) -> Option<::notify::RecommendedWatcher> {
+    use ::notify::{RecursiveMode, Watcher};
+    let ours = |p: &Path| {
+        p.components().any(|c| c.as_os_str() == crate::store::META_DIR)
+            || p.extension().map(|e| e == "part" || e == "tmp").unwrap_or(false)
+    };
+    let mut watcher = ::notify::recommended_watcher(move |event: ::notify::Result<::notify::Event>| {
+        if let Ok(event) = event {
+            if event.paths.iter().any(|p| !ours(p)) {
+                let _ = changes.send(());
+            }
+        }
+    })
+    .map_err(|e| log::warn!("can't watch the folder for changes ({e}); the cable checks every few seconds"))
+    .ok()?;
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .map_err(|e| log::warn!("can't watch the folder for changes ({e}); the cable checks every few seconds"))
+        .ok()?;
+    Some(watcher)
 }

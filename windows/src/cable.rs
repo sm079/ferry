@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,8 +24,12 @@ use crate::util;
 
 pub const PAGES: &str = "com.apple.Pages";
 pub const ROOT: &str = "/Documents/Ferry";
-const POLL: Duration = Duration::from_secs(3);
-const RESYNC: Duration = Duration::from_secs(15);
+/// how often to look for a phone being plugged in
+const POLL: Duration = Duration::from_secs(2);
+/// how often to look for changes on a plugged-in phone (changes on the PC sync at once)
+const PHONE_POLL: Duration = Duration::from_secs(2);
+/// how often to tell the app on the phone that it's connected by cable
+const STATUS_EVERY: Duration = Duration::from_secs(5);
 /// how long one cable sync may hold the folder before a Wi-Fi sync may take over
 const CLAIM_SECONDS: u64 = 6 * 3600;
 
@@ -59,6 +64,19 @@ impl PhoneFolder {
         let id = new_uuid();
         self.afc.write_bytes(&file, id.as_bytes())?;
         Ok(id)
+    }
+
+    /// Leaves a note for the Ferry app: this PC is connected by cable and syncing this folder.
+    /// The app shows "Connected by cable" while the note is fresh, when it can't reach the PC
+    /// over Wi-Fi.
+    pub fn write_status(&mut self, pc_name: &str) -> usb::Result<()> {
+        let note = serde_json::json!({"pc": pc_name, "at": util::now_epoch()});
+        let file = format!("{}/cable.json", self.meta);
+        self.afc.write_bytes(&format!("{file}.part"), note.to_string().as_bytes())?;
+        if self.afc.stat(&file)?.is_some() {
+            self.afc.remove(&file)?;
+        }
+        self.afc.rename(&format!("{file}.part"), &file)
     }
 
     /// {rel: (size, mtime)} for every synced file, like scan() on the PC.
@@ -287,38 +305,48 @@ pub fn open_phone(device_id: u64, udid: &str) -> usb::Result<(PhoneFolder, Strin
     Ok((PhoneFolder::new(Box::new(afc))?, name))
 }
 
-/// Syncs with the plugged-in iPhone unless syncing is paused, the cable is off or Wi-Fi is syncing.
-pub fn sync_device(folder: &Folder, hub: &Hub, device_id: u64, udid: &str) -> usb::Result<Option<(String, Summary)>> {
+/// Syncs with a connected phone unless syncing is paused, the cable is off or Wi-Fi is syncing.
+pub fn sync_with(folder: &Folder, hub: &Hub, phone: &mut PhoneFolder, name: &str) -> usb::Result<Option<Summary>> {
     if hub.paused() || !hub.cable_enabled() || !folder.claim("cable", CLAIM_SECONDS) {
         return Ok(None);
     }
-    let result = (|| {
-        let (mut phone, name) = open_phone(device_id, udid)?;
-        hub.set_cable("syncing", Some(&name), None);
-        let summary = run_sync(folder, &mut phone, hub, &name);
-        hub.set_cable("plugged", Some(&name), None);
-        summary.map(|s| Some((name, s)))
-    })();
+    hub.set_cable("syncing", Some(name), None);
+    let result = run_sync(folder, phone, hub, name);
+    hub.set_cable("plugged", Some(name), None);
     folder.release("cable");
-    result
+    result.map(Some)
 }
 
 fn changed(summary: &Summary) -> bool {
     summary.values().any(|n| *n != 0)
 }
 
-/// Syncs whenever an iPhone is plugged in, and every few seconds while it stays plugged in.
-pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, stop: Arc<AtomicBool>) {
-    let mut connected: Option<String> = None;
-    let mut name: Option<String> = None;
-    let mut last_sync = Instant::now() - RESYNC;
+/// The phone that's plugged in, kept connected while it stays plugged in: connecting (a lockdown
+/// session and finding Pages) takes about a second, a sync of an unchanged folder much less.
+struct Session {
+    udid: String,
+    phone: PhoneFolder,
+    name: String,
+    last_status: Option<Instant>,
+}
+
+/// Syncs whenever an iPhone is plugged in, then every couple of seconds while it stays plugged
+/// in, and at once when something changes in the PC folder (`pc_changes`).
+pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, pc_name: String, pc_changes: Receiver<()>, stop: Arc<AtomicBool>) {
+    let mut session: Option<Session> = None;
     let mut problem: Option<String> = None;
     let mut service_down = false;
+    let wait = |timeout: Duration| -> bool {
+        // true when the PC folder changed; drains a burst of changes into one sync
+        let changed = pc_changes.recv_timeout(timeout).is_ok();
+        while pc_changes.try_recv().is_ok() {}
+        changed
+    };
     while !stop.load(Ordering::Relaxed) {
         if !hub.cable_enabled() {
             hub.set_cable("off", None, None);
-            connected = None;
-            thread::sleep(POLL);
+            session = None;
+            wait(POLL);
             continue;
         }
         let devices = match usb::list_devices() {
@@ -332,54 +360,72 @@ pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, stop: Arc<AtomicBool>) {
                     service_down = true;
                 }
                 hub.set_cable("no_service", None, None);
+                session = None;
                 thread::sleep(Duration::from_secs(10));
                 continue;
             }
         };
         let Some((device_id, udid)) = devices.into_iter().next() else {
-            if connected.is_some() {
+            if session.take().is_some() {
                 log::info!("iPhone unplugged");
             }
-            connected = None;
-            name = None;
             problem = None;
             hub.set_cable("none", None, None);
-            thread::sleep(POLL);
+            wait(POLL);
             continue;
         };
-        let first = connected.as_deref() != Some(udid.as_str());
-        if first {
-            hub.set_cable("plugged", name.as_deref(), None);
-        }
-        if first || last_sync.elapsed() >= RESYNC {
-            match sync_device(&folder, &hub, device_id, &udid) {
-                Ok(Some((phone, summary))) => {
-                    last_sync = Instant::now();
-                    if first {
-                        log::info!("{phone} plugged in");
-                    }
-                    if changed(&summary) {
-                        hub.synced("cable", &phone, &summary);
-                    }
-                    name = Some(phone);
-                    connected = Some(udid);
-                    problem = None;
+        if session.as_ref().map(|s| s.udid != udid).unwrap_or(true) {
+            match open_phone(device_id, &udid) {
+                Ok((phone, name)) => {
+                    log::info!("{name} plugged in");
+                    hub.set_cable("plugged", Some(&name), None);
+                    session = Some(Session { udid: udid.clone(), phone, name, last_status: None });
                 }
-                Ok(None) => {}
                 Err(e) => {
-                    let msg = e.to_string();
-                    hub.set_cable("problem", name.as_deref(), Some(&msg));
-                    if problem.as_deref() != Some(msg.as_str()) {
-                        log::warn!("cable sync failed: {msg}");
-                        if matches!(e, UsbError::Device(_)) {
-                            hub.problem("Ferry couldn't sync over the cable", &msg);
-                        }
-                        problem = Some(msg);
-                    }
+                    report(&hub, &mut problem, None, &e);
+                    wait(POLL);
+                    continue;
                 }
             }
         }
-        thread::sleep(POLL);
+        let s = session.as_mut().unwrap();
+        let mut ok = true;
+        match sync_with(&folder, &hub, &mut s.phone, &s.name) {
+            Ok(Some(summary)) => {
+                if changed(&summary) {
+                    hub.synced("cable", &s.name, &summary);
+                }
+                problem = None;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                report(&hub, &mut problem, Some(&s.name), &e);
+                ok = false;
+            }
+        }
+        // tell the app on the phone it's connected by cable, even without Wi-Fi
+        if ok && s.last_status.map(|t| t.elapsed() >= STATUS_EVERY).unwrap_or(true) {
+            match s.phone.write_status(&pc_name) {
+                Ok(()) => s.last_status = Some(Instant::now()),
+                Err(_) => ok = false,
+            }
+        }
+        if !ok {
+            session = None; // connect afresh next time
+        }
+        wait(PHONE_POLL);
+    }
+}
+
+fn report(hub: &Hub, problem: &mut Option<String>, name: Option<&str>, e: &UsbError) {
+    let msg = e.to_string();
+    hub.set_cable("problem", name, Some(&msg));
+    if problem.as_deref() != Some(msg.as_str()) {
+        log::warn!("cable sync failed: {msg}");
+        if matches!(e, UsbError::Device(_)) {
+            hub.problem("Ferry couldn't sync over the cable", &msg);
+        }
+        *problem = Some(msg);
     }
 }
 
@@ -691,13 +737,28 @@ pub mod tests {
 
     #[test]
     fn no_sync_while_paused_off_or_wifi_busy() {
-        let r = rig();
+        let mut r = rig();
+        r.pc_put("a.txt", b"x", T0);
         r.hub.change(Some(true), None, None).unwrap();
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
+        assert!(sync_with(&r.folder, &r.hub, &mut r.phone, "Test iPhone").unwrap().is_none());
         r.hub.change(Some(false), None, Some(false)).unwrap();
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
+        assert!(sync_with(&r.folder, &r.hub, &mut r.phone, "Test iPhone").unwrap().is_none());
         r.hub.change(None, None, Some(true)).unwrap();
         assert!(r.folder.claim("wifi", 60));
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
+        assert!(sync_with(&r.folder, &r.hub, &mut r.phone, "Test iPhone").unwrap().is_none());
+        assert!(r.afc.get("a.txt").is_none());
+        r.folder.release("wifi");
+        assert_eq!(sync_with(&r.folder, &r.hub, &mut r.phone, "Test iPhone").unwrap().unwrap()["to_phone"], 1);
+    }
+
+    #[test]
+    fn leaves_a_status_note_for_the_app() {
+        let mut r = rig();
+        r.phone.write_status("Test PC").unwrap();
+        r.phone.write_status("Test PC").unwrap(); // replaces the last one
+        let note: serde_json::Value = serde_json::from_slice(&r.afc.get(".ferry/cable.json").unwrap()).unwrap();
+        assert_eq!(note["pc"], "Test PC");
+        assert!(note["at"].as_f64().unwrap() > 1.7e9);
+        assert!(r.phone.scan().unwrap().is_empty()); // it's hidden from the sync
     }
 }
