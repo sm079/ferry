@@ -76,6 +76,9 @@ final class AppModel {
     /// the folder Ferry is holding access to (a security-scoped bookmark)
     @ObservationIgnored private var accessing: URL?
     @ObservationIgnored private var cableWatch: Task<Void, Never>?
+    /// The PC connected by cable, while its note is fresh.
+    private(set) var cablePCName: String?
+    @ObservationIgnored private var folderFingerprint: [Int64] = []
 
     init() {
         let fm = FileManager.default
@@ -609,30 +612,59 @@ final class AppModel {
         return pc
     }
 
-    /// Wi-Fi can't reach the PC, but the cable is syncing: say so, and keep the list fresh as the
-    /// PC adds and removes files, until the cable goes away.
+    /// Wi-Fi can't reach the PC, but the cable is syncing: say so.
     private func showCable(_ pc: String) {
         status = .cable(pc)
-        // what the last Wi-Fi plan said is waiting is out of date: the cable moves it now
+        cableConnected(pc)
+    }
+
+    /// The cable is syncing this folder: what the last Wi-Fi plan said is waiting is out of date,
+    /// because the cable moves it now.
+    private func cableConnected(_ pc: String) {
+        guard cablePCName != pc else { return }
+        cablePCName = pc
         pending = [:]
         pendingKnown = false
         batch = [:]
+        touched()
+    }
+
+    /// While the app is open, notices the cable: the PC changes files in the folder without the
+    /// app being involved, so the list refreshes whenever the folder's contents change, and the
+    /// status says the phone is connected by cable while no Wi-Fi sync is running.
+    func watchCable() {
         guard cableWatch == nil else { return }
         cableWatch = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard let self, case .cable = self.status else { break }
+                guard let self else { return }
                 if let pc = self.cablePC() {
-                    self.status = .cable(pc)
+                    self.cableConnected(pc)
+                    if !self.isSyncing { self.status = .cable(pc) }
+                    let now = self.fingerprint()
+                    if now != self.folderFingerprint {
+                        self.folderFingerprint = now
+                        self.touched()
+                    }
+                } else if self.cablePCName != nil {
+                    self.cablePCName = nil
+                    if case .cable = self.status { self.status = .idle }
                     self.touched()
-                } else {
-                    self.status = .idle
-                    self.touched()
-                    break
                 }
+                try? await Task.sleep(for: .seconds(2))
             }
-            self?.cableWatch = nil
         }
+    }
+
+    func stopWatchingCable() {
+        cableWatch?.cancel()
+        cableWatch = nil
+    }
+
+    /// Cheap summary of the folder's contents: number of files, total size, newest change.
+    private func fingerprint() -> [Int64] {
+        let files = allFiles(under: "")
+        let newest = files.map { Int64($0.modified.timeIntervalSince1970 * 1000) }.max() ?? 0
+        return [Int64(files.count), files.reduce(0) { $0 + $1.size }, newest]
     }
 
     private static func describe(_ error: Error) -> String {
