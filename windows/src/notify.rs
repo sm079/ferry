@@ -16,9 +16,7 @@ const OLD_APP_ID: &str = "dev.pctransfer.ferry";
 /// Registers Ferry's app ID (once per start; cheap) with an icon saved in the data folder.
 pub fn register(data_dir: &Path) {
     let icon = data_dir.join("ferry.png");
-    if !icon.exists() {
-        let _ = std::fs::write(&icon, include_bytes!("../ui/logo.png"));
-    }
+    let _ = std::fs::write(&icon, include_bytes!("../ui/logo.png")); // refreshed, in case the icon changed
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(format!(r"Software\Classes\AppUserModelId\{OLD_APP_ID}"));
     if let Ok((key, _)) = hkcu.create_subkey(format!(r"Software\Classes\AppUserModelId\{APP_ID}")) {
