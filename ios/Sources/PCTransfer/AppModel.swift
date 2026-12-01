@@ -797,6 +797,14 @@ final class AppModel {
 
     private func join(_ folder: String, _ name: String) -> String { folder.isEmpty ? name : "\(folder)/\(name)" }
 
+    /// Where a new file goes: `folder`, or its type folder when that's the root (which stays tidy).
+    private func destination(for name: String, in folder: String) -> String {
+        guard folder.isEmpty else { return folder }
+        let target = FileKind(url: URL(fileURLWithPath: name), isDirectory: false).tidyFolder
+        try? FileManager.default.createDirectory(at: url(for: target), withIntermediateDirectories: true)
+        return target
+    }
+
     /// Copies files picked from Files or Photos into `folder`, then syncs.
     func importFiles(_ urls: [URL], into folder: String, securityScoped: Bool) {
         let fm = FileManager.default
@@ -804,8 +812,9 @@ final class AppModel {
         for src in urls {
             let scoped = securityScoped && src.startAccessingSecurityScopedResource()
             defer { if scoped { src.stopAccessingSecurityScopedResource() } }
-            let name = freeName(src.lastPathComponent, in: folder)
-            do { try fm.copyItem(at: src, to: url(for: join(folder, name))) } catch { failed += 1 }
+            let target = destination(for: src.lastPathComponent, in: folder)
+            let name = freeName(src.lastPathComponent, in: target)
+            do { try fm.copyItem(at: src, to: url(for: join(target, name))) } catch { failed += 1 }
         }
         if failed > 0 { alert = "\(failed) item\(failed == 1 ? "" : "s") couldn't be added." }
         touched()
@@ -829,8 +838,9 @@ final class AppModel {
             alert = "There's nothing to paste. Copy some text or an image first."
             return
         }
+        let target = destination(for: name, in: folder)
         do {
-            try data.write(to: url(for: join(folder, freeName(name, in: folder))))
+            try data.write(to: url(for: join(target, freeName(name, in: target))))
         } catch {
             alert = "Couldn't paste: \(error.localizedDescription)"
         }

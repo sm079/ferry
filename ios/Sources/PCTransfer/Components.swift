@@ -131,9 +131,9 @@ struct FileRow: View {
     private var trailing: some View {
         switch state {
         case .moving:
-            controlButton("pause.fill")
+            controlButton("pause.fill", label: "Pause")
         case .paused:
-            controlButton("play.fill")
+            controlButton("play.fill", label: "Resume")
         case .queued(let dir):
             stateText("\(dir.arrow) Waiting", dir.color)
         case .waiting(let dir, let remote):
@@ -145,19 +145,23 @@ struct FileRow: View {
                 SyncBadge(label: activity.label)
             } else if state == .synced {
                 Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .accessibilityLabel("Synced")
             }
         }
     }
 
-    private func controlButton(_ symbol: String) -> some View {
+    private func controlButton(_ symbol: String, label: String) -> some View {
         Button(action: togglePause) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .bold))
                 .frame(width: 30, height: 30)
                 .background(.primary.opacity(0.08), in: Circle())
+                .frame(width: 44, height: 44)  // a comfortable tap target around the small circle
+                .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .foregroundStyle(.primary)
+        .accessibilityLabel("\(label) \(item.name)")
     }
 
     var body: some View {

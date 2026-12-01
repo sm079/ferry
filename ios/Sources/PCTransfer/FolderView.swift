@@ -68,6 +68,7 @@ struct FolderView: View {
             if gridView { grid } else { list }
         }
         .navigationTitle(title)
+        .toolbarTitleDisplayMode(.inlineLarge)
         .toolbar { toolbar }
         .safeAreaInset(edge: .bottom) { bottomBar }
         .task(id: "\(model.revision)|\(search)|\(path)") { load() }
@@ -214,6 +215,7 @@ struct FolderView: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .accessibilityLabel("Sort and view")
     }
 
     private var countText: String {
@@ -271,6 +273,7 @@ struct FolderView: View {
                 .font(.title3)
                 .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                 .opacity(item.isRemote ? 0.3 : 1)
+                .accessibilityHidden(true)
         }
     }
 
@@ -476,6 +479,7 @@ struct FolderView: View {
                             .font(.title2.weight(.semibold))
                             .frame(width: 50, height: 50)
                     }
+                    .accessibilityLabel("Add files")
                     .menuStyle(.button)
                     .buttonStyle(.glass)
                     .buttonBorderShape(.circle)

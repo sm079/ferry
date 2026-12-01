@@ -84,9 +84,6 @@ struct MoveSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Button { moveTo("") } label: {
-                    Label("PC Transfer", systemImage: "house")
-                }
                 ForEach(folders.filter(allowed), id: \.self) { folder in
                     Button { moveTo(folder) } label: {
                         Label((folder as NSString).lastPathComponent, systemImage: "folder")
