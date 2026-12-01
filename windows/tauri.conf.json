@@ -40,10 +40,19 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
     "publisher": "Ferry",
     "shortDescription": "Ferry",
     "longDescription": "Keeps a folder on this PC and a folder on your iPhone the same, over Wi-Fi and the cable.",
-    "icon": ["icons/icon.ico"]
+    "icon": ["icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "installer-hooks.nsh",
+        "displayLanguageSelector": false
+      }
+    }
   }
 }
