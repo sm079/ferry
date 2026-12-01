@@ -15,14 +15,15 @@ Three ways to use it:
 ## Sync over Wi-Fi with the PC Transfer app
 
 The iPhone app in `ios/` keeps its own **PC Transfer** folder (also shown in
-the Files app under **On My iPhone › PC Transfer**) in sync with the PC's
-`share/` folder whenever both are on the same Wi-Fi.
+the Files app under **On My iPhone › PC Transfer**) identical to a folder on
+the PC whenever both are on the same Wi-Fi.
 
 On the PC, the background watcher serves the folder automatically:
 
 ```
-python autostart.py --install    # cable + Wi-Fi, now and at every login
-python wifi_sync.py              # or just the Wi-Fi server, in this window
+python autostart.py --install                          # cable + Wi-Fi share/, at every login
+python autostart.py --install --wifi-folder "D:\Sync"  # Wi-Fi app syncs a folder of its own
+python wifi_sync.py "D:\Sync"                          # or just the Wi-Fi server, in this window
 ```
 
 The Wi-Fi network must be set to **Private** in Windows, and Python allowed
@@ -33,11 +34,17 @@ into the app's Settings.
 On the iPhone, open the app. The first time, it asks to pair: the PC shows a
 6-digit code in a notification, which you type into the app.
 
-- **Sync rules:** new files are copied across; a file changed on one side
-  replaces the other; a file changed on both sides is kept twice, with the
-  iPhone's copy renamed `name (iPhone).ext` until you choose one in the app.
-  Replaced files are kept for 30 days (`share/.replaced/` on the PC). Deleting
-  a file on one side never deletes it on the other.
+- **Sync rules:** the two folders are kept the same. New files are copied
+  across, and moves, renames and deletes are repeated on the other side. A file
+  changed on one side replaces the other; a file changed on both sides is kept
+  twice, with the iPhone's copy renamed `name (iPhone).ext` until you choose
+  one in the app. If one side was edited and the other deleted, the edit wins.
+- **Nothing is lost by accident:** deleted and replaced files are kept for 30
+  days (`.replaced/` in the PC folder), and a side that is suddenly completely
+  empty passes on no deletions.
+- **Progress and pausing:** every file shows in the app, synced or not, with a
+  progress bar per file and for the whole sync. Files can be paused one at a
+  time or all at once, and resume where they stopped.
 - **When it syncs:** when you open the app, pull down on the list or tap
   **Sync now**, and now and then in the background. For a sync whenever you
   get home, make a Shortcuts automation (Wi-Fi › your network) that opens

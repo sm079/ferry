@@ -764,7 +764,8 @@ def pc_name():
 def default_on_synced(device, summary):
     parts = []
     for key, label in (("to_phone", "to iPhone"), ("to_pc", "to PC"),
-                       ("updated", "updated"), ("conflicts", "kept both")):
+                       ("updated", "updated"), ("conflicts", "kept both"),
+                       ("moved", "moved"), ("deleted", "deleted")):
         n = summary.get(key) or 0
         if n:
             parts.append(f"{n} {label}")
