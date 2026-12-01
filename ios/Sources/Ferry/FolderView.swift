@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 
 struct FolderView: View {
     @Environment(AppModel.self) private var model
-    let path: String
+    /// The folder on show. Folders open in place, so everything above the list stays put.
+    @State private var path = ""
+    @State private var goingDeeper = true
 
     @AppStorage("sortKey") private var sortKey: SortKey = .date
     @AppStorage("sortAscending") private var ascending = false
@@ -31,7 +33,7 @@ struct FolderView: View {
     @State private var showImporter = false
 
     private var isRoot: Bool { path.isEmpty }
-    private var title: String { isRoot ? "Ferry" : (path as NSString).lastPathComponent }
+    private var folderName: String { (path as NSString).lastPathComponent }
 
     private var items: [FileItem] {
         let filtered = loaded.filter { item in
@@ -49,7 +51,7 @@ struct FolderView: View {
     var body: some View {
         withSheets
             .onChange(of: model.pairingRequest) { _, request in
-                if isRoot, request != nil, !showSettings { showPairing = true }
+                if request != nil, !showSettings { showPairing = true }
             }
             .photosPicker(isPresented: $showPhotos, selection: $photoItems,
                           matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
@@ -67,9 +69,10 @@ struct FolderView: View {
         Group {
             if gridView { grid } else { list }
         }
-        .navigationTitle(title)
+        .navigationTitle("Ferry")
         .toolbar { toolbar }
         .safeAreaInset(edge: .bottom) { bottomBar }
+        .simultaneousGesture(edgeSwipe)
         .task(id: "\(model.revision)|\(search)|\(path)") { load() }
     }
 
@@ -123,22 +126,47 @@ struct FolderView: View {
         selection = []
     }
 
+    /// Opens a folder (or goes back up) without leaving the screen.
+    private func go(to folder: String) {
+        guard folder != path else { return }
+        goingDeeper = folder.count > path.count
+        search = ""
+        endSelection()
+        withAnimation(.snappy(duration: 0.3)) {
+            path = folder
+            load()
+        }
+    }
+
+    private func goUp() {
+        guard !isRoot else { return }
+        go(to: (path as NSString).deletingLastPathComponent)
+    }
+
+    /// A swipe in from the left edge goes up a level, standing in for the system back swipe.
+    private var edgeSwipe: some Gesture {
+        DragGesture(minimumDistance: 20, coordinateSpace: .global)
+            .onEnded { value in
+                guard !isRoot, value.startLocation.x < 28,
+                      value.translation.width > 70, abs(value.translation.height) < 80 else { return }
+                goUp()
+            }
+    }
+
     // MARK: - header
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if isRoot {
-                Group {
-                    if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
-                        TotalCard()
-                    } else {
-                        StatusPill {
-                            if case .notPaired = model.status { showPairing = true } else { showSettings = true }
-                        }
+            Group {
+                if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
+                    TotalCard()
+                } else {
+                    StatusPill {
+                        if case .notPaired = model.status { showPairing = true } else { showSettings = true }
                     }
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 16)
             searchRow
                 .padding(.horizontal, 16)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -159,7 +187,7 @@ struct FolderView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search files", text: $search)
+                TextField(isRoot ? "Search files" : "Search in \(folderName)", text: $search)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -223,6 +251,51 @@ struct FolderView: View {
         return "\(n) \(noun) · \(sortKey.describe(ascending: ascending))"
     }
 
+    /// "< Back   Ferry > Models > Old", shown above the list inside a folder.
+    private var pathBar: some View {
+        let parts = path.split(separator: "/").map(String.init)
+        return HStack(spacing: 8) {
+            Button(action: goUp) {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left")
+                    Text("Back")
+                }
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.ferry)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    crumb("Ferry", to: "")
+                    ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                        if index == parts.count - 1 {
+                            Text(part).fontWeight(.semibold).lineLimit(1)
+                        } else {
+                            crumb(part, to: parts[...index].joined(separator: "/"))
+                        }
+                    }
+                }
+                .font(.subheadline)
+            }
+            .defaultScrollAnchor(.trailing)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+    }
+
+    private func crumb(_ name: String, to folder: String) -> some View {
+        Button(name) { go(to: folder) }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.ferry)
+            .lineLimit(1)
+    }
+
     private var listHeader: some View {
         HStack {
             Text(countText)
@@ -234,7 +307,7 @@ struct FolderView: View {
         }
         .font(.subheadline)
         .padding(.horizontal, 32)
-        .padding(.top, 22)
+        .padding(.top, isRoot ? 22 : 12)
         .padding(.bottom, 8)
     }
 
@@ -244,24 +317,34 @@ struct FolderView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header
+                if !isRoot { pathBar }
                 listHeader
-                if items.isEmpty {
-                    emptyState.padding(.top, 32)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 { Divider().padding(.leading, selecting ? 100 : 62) }
-                            row(item)
+                Group {
+                    if items.isEmpty {
+                        emptyState.padding(.top, 32)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 { Divider().padding(.leading, selecting ? 100 : 62) }
+                                row(item)
+                            }
                         }
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .padding(.horizontal, 16)
                     }
-                    .background(Color(.secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .padding(.horizontal, 16)
                 }
+                .id(path)
+                .transition(listTransition)
             }
             .padding(.bottom, 16)
         }
         .background(Color(.systemGroupedBackground))
+    }
+
+    private var listTransition: AnyTransition {
+        .asymmetric(insertion: .move(edge: goingDeeper ? .trailing : .leading).combined(with: .opacity),
+                    removal: .move(edge: goingDeeper ? .leading : .trailing).combined(with: .opacity))
     }
 
     @ViewBuilder
@@ -280,8 +363,7 @@ struct FolderView: View {
     private func row(_ item: FileItem) -> some View {
         let content = HStack(spacing: 12) {
             selectionMark(item)
-            FileRow(item: item, activity: model.recentActivity(for: item.rel), isConflict: isUnresolved(item),
-                    state: model.transferState(for: item)) { model.togglePause(item.rel) }
+            fileRow(item)
             if item.isDirectory && !selecting {
                 Image(systemName: "chevron.right")
                     .font(.footnote.weight(.semibold))
@@ -292,29 +374,42 @@ struct FolderView: View {
         .padding(.vertical, 10)
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22, style: .continuous))
         .contentShape(Rectangle())
-        Group {
-            if item.isDirectory && !selecting {
-                NavigationLink(value: item.rel) { content }
-                    .buttonStyle(.plain)
-            } else {
-                content.onTapGesture { open(item) }
+        content
+            .onTapGesture { if item.isDirectory && !selecting { go(to: item.rel) } else { open(item) } }
+            .contextMenu { menu(for: item) }
+    }
+
+    private func fileRow(_ item: FileItem) -> FileRow {
+        if item.isDirectory {
+            let progress = model.folderProgress(item.rel)
+            return FileRow(item: item, activity: nil, isConflict: false, state: .none,
+                           folder: progress,
+                           itemCount: item.isRemote ? nil : model.itemCount(in: item.rel),
+                           syncKnown: model.pendingKnown) {
+                model.setFolderPaused(item.rel, !(progress?.allPaused ?? false))
             }
         }
-        .contextMenu { menu(for: item) }
+        return FileRow(item: item, activity: model.recentActivity(for: item.rel), isConflict: isUnresolved(item),
+                       state: model.transferState(for: item)) { model.togglePause(item.rel) }
     }
 
     private var grid: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header
+                if !isRoot { pathBar }
                 listHeader
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 14)], spacing: 18) {
-                    ForEach(items) { item in
-                        gridCell(item)
+                Group {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 14)], spacing: 18) {
+                        ForEach(items) { item in
+                            gridCell(item)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    if items.isEmpty { emptyState.padding(.top, 32) }
                 }
-                .padding(.horizontal, 16)
-                if items.isEmpty { emptyState.padding(.top, 32) }
+                .id(path)
+                .transition(listTransition)
             }
             .padding(.bottom, 16)
         }
@@ -338,6 +433,10 @@ struct FolderView: View {
                     }
                 }
                 .overlay(alignment: .bottom) {
+                    if item.isDirectory, let f = model.folderProgress(item.rel), f.moving != nil || f.done > 0 {
+                        ThinBar(fraction: f.fraction, color: f.allPaused || f.moving == nil ? .gray : f.direction.color)
+                            .padding(8)
+                    }
                     switch model.transferState(for: item) {
                     case .moving(let dir, let done, let total):
                         ThinBar(fraction: total > 0 ? Double(done) / Double(total) : 1, color: dir.color).padding(8)
@@ -353,14 +452,8 @@ struct FolderView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 104)
         }
-        Group {
-            if item.isDirectory && !selecting {
-                NavigationLink(value: item.rel) { cell }
-            } else {
-                Button { open(item) } label: { cell }
-            }
-        }
-        .buttonStyle(.plain)
+        Button { if item.isDirectory && !selecting { go(to: item.rel) } else { open(item) } } label: { cell }
+            .buttonStyle(.plain)
         .contextMenu { menu(for: item) }
     }
 
@@ -418,8 +511,27 @@ struct FolderView: View {
         }
     }
 
+    /// Pause, resume or hurry everything inside a folder.
+    @ViewBuilder
+    private func folderActions(for item: FileItem) -> some View {
+        if let f = model.folderProgress(item.rel) {
+            if f.allPaused {
+                Button { model.setFolderPaused(item.rel, false) } label: { Label("Resume folder", systemImage: "play") }
+            } else {
+                Button { model.setFolderPaused(item.rel, true) } label: { Label("Pause folder", systemImage: "pause") }
+            }
+            if model.hasDownloads(under: item.rel) {
+                Button { model.downloadFolderNow(item.rel) } label: {
+                    Label("Download folder now", systemImage: "arrow.down.circle")
+                }
+            }
+            Divider()
+        }
+    }
+
     @ViewBuilder
     private func menu(for item: FileItem) -> some View {
+        if item.isDirectory { folderActions(for: item) }
         if item.isRemote {
             if !item.isDirectory {
                 Button { model.transferNow(item.rel) } label: { Label("Download now", systemImage: "arrow.down.circle") }
@@ -453,9 +565,7 @@ struct FolderView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            if isRoot {
-                Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
-            }
+            Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
         }
     }
 

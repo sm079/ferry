@@ -241,11 +241,17 @@ final class AppModel {
         var bytes: Int64 = 0, done: Int64 = 0
         var downBytes: Int64 = 0, downDone: Int64 = 0
         var upBytes: Int64 = 0, upDone: Int64 = 0
+        var paused = 0
     }
 
     var totals: Totals {
         var t = Totals()
         for (path, item) in batch {
+            // with only some files paused, the card counts the rest and says how many are paused
+            if !saved.pausedAll && saved.paused.contains(path) && pending[path] != nil {
+                t.paused += 1
+                continue
+            }
             let finished = batchDone.contains(path)
             let done = finished ? item.size : min(progress[path] ?? 0, item.size)
             t.files += 1
@@ -277,6 +283,103 @@ final class AppModel {
 
     /// True while files are actually moving (or waiting their turn) in a sync.
     var hasTransfers: Bool { !activePaths.isEmpty || (isSyncing && batchDone.count < batch.count) }
+
+    /// Files that still have to move under a folder, at any depth.
+    struct FolderProgress {
+        var files = 0, filesDone = 0
+        var bytes: Int64 = 0, done: Int64 = 0
+        /// Still to move, in total and by direction.
+        var left = 0, leftDown = 0, leftUp = 0
+        var leftBytes: Int64 = 0
+        var paused = 0
+        var moving: Direction?
+
+        var allPaused: Bool { left > 0 && paused == left }
+        var fraction: Double { bytes > 0 ? Double(done) / Double(bytes) : 0 }
+        /// The direction most of what's left is going.
+        var direction: Direction { leftUp > leftDown ? .up : .down }
+    }
+
+    private func isPaused(_ path: String) -> Bool { saved.pausedAll || saved.paused.contains(path) }
+
+    private func pendingPaths(under folder: String) -> [String] {
+        let prefix = folder + "/"
+        return pending.keys.filter { $0.hasPrefix(prefix) }
+    }
+
+    /// Progress of everything under `folder`, or nil when nothing there has to move.
+    func folderProgress(_ folder: String) -> FolderProgress? {
+        let prefix = folder + "/"
+        var f = FolderProgress()
+        var paths = Set(pending.keys.filter { $0.hasPrefix(prefix) })
+        guard !paths.isEmpty else { return nil }
+        paths.formUnion(batch.keys.filter { $0.hasPrefix(prefix) })
+        for path in paths {
+            guard let item = pending[path] ?? batch[path] else { continue }
+            let finished = pending[path] == nil
+            f.files += 1
+            f.bytes += item.size
+            if finished {
+                f.filesDone += 1
+                f.done += item.size
+                continue
+            }
+            f.done += min(progress[path] ?? partialSize(item), item.size)
+            f.left += 1
+            f.leftBytes += item.size
+            if item.direction == .down { f.leftDown += 1 } else { f.leftUp += 1 }
+            if activePaths.contains(path) { f.moving = item.direction }
+            if isPaused(path) { f.paused += 1 }
+        }
+        return f
+    }
+
+    /// Pauses or resumes every file under a folder.
+    func setFolderPaused(_ folder: String, _ pause: Bool) {
+        let paths = pendingPaths(under: folder)
+        guard !paths.isEmpty else { return }
+        if pause {
+            update { $0.paused.formUnion(paths) }
+            for path in paths { tasks[path]?.cancel() }
+        } else {
+            let inside = Set(paths)
+            let others = pending.keys.filter { !inside.contains($0) }
+            update {
+                $0.paused.subtract(inside)
+                if $0.pausedAll {
+                    // resuming one folder while everything is paused: the rest stay paused
+                    $0.paused.formUnion(others)
+                    $0.pausedAll = false
+                }
+            }
+            if isSyncing { wake() } else { Task { await sync() } }
+        }
+        touched()
+    }
+
+    /// Moves a folder's downloads to the front of the queue (and resumes them if paused).
+    func downloadFolderNow(_ folder: String) {
+        let paths = pendingPaths(under: folder)
+            .filter { pending[$0]?.direction == .down }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        guard !paths.isEmpty else { return }
+        let set = Set(paths)
+        priority.removeAll { set.contains($0) }
+        priority.insert(contentsOf: paths, at: 0)
+        if paths.contains(where: isPaused) {
+            setFolderPaused(folder, false)
+        } else if isSyncing { wake() } else { Task { await sync() } }
+    }
+
+    func hasDownloads(under folder: String) -> Bool {
+        pendingPaths(under: folder).contains { pending[$0]?.direction == .down }
+    }
+
+    /// How many files and folders sit directly inside a local folder.
+    func itemCount(in folder: String) -> Int {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: url(for: folder).path)) ?? []
+        return names.filter { !$0.hasPrefix(".") && !Self.skip($0) }.count
+    }
 
     func isConflictCopy(_ rel: String) -> Bool { saved.conflicts[rel] != nil }
 

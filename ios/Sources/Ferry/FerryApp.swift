@@ -8,8 +8,7 @@ struct FerryApp: App {
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                FolderView(path: "")
-                    .navigationDestination(for: String.self) { FolderView(path: $0) }
+                FolderView()
             }
             .environment(model)
             .tint(Color.ferry)

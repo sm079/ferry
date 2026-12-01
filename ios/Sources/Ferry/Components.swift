@@ -91,31 +91,66 @@ struct FileRow: View {
     let activity: Activity?
     let isConflict: Bool
     let state: TransferState
+    /// For folders: what still has to move inside, and how many items it holds.
+    var folder: AppModel.FolderProgress? = nil
+    var itemCount: Int? = nil
+    var syncKnown = false
     var togglePause: () -> Void = {}
 
     private func amount(_ done: Int64, _ total: Int64) -> String {
         "\(Format.size(done)) of \(Format.size(total))"
     }
 
-    private var meta: String {
-        if item.isDirectory { return item.isRemote ? "On PC" : "Folder" }
+    private func files(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
+
+    private var meta: Text {
+        if item.isDirectory { return folderMeta }
         switch state {
         case .moving(let dir, let done, let total):
             let pct = total > 0 ? Int(Double(done) / Double(total) * 100) : 100
-            return "\(dir.arrow) \(amount(done, total)) · \(pct)%"
+            return Text(verbatim: "\(dir.arrow) \(amount(done, total)) · \(pct)%")
         case .paused(_, let done, let total):
-            return done > 0 ? "Paused · \(amount(done, total))" : "Paused · \(Format.size(total))"
+            return Text(verbatim: done > 0 ? "Paused · \(amount(done, total))" : "Paused · \(Format.size(total))")
         case .queued:
-            return "Next · " + Format.size(item.size)
+            return Text(verbatim: "Next · " + Format.size(item.size))
         case .waiting(_, let remote) where remote:
-            return "On PC · " + Format.size(item.size)
+            return Text(verbatim: "On PC · " + Format.size(item.size))
         default:
-            if isConflict { return Format.shortDate(item.modified) + " · changed on both" }
-            return Format.shortDate(item.modified) + " · " + Format.size(item.size)
+            if isConflict { return Text(verbatim: Format.shortDate(item.modified) + " · changed on both") }
+            return Text(verbatim: Format.shortDate(item.modified) + " · " + Format.size(item.size))
         }
     }
 
+    private var folderMeta: Text {
+        guard let f = folder else {
+            if item.isRemote { return Text(verbatim: "On PC") }
+            let n = itemCount ?? 0
+            return Text(verbatim: n == 1 ? "1 item" : "\(n) items")
+        }
+        if let dir = f.moving, !f.allPaused {
+            let pct = Int(f.fraction * 100)
+            return Text(verbatim: "\(dir.arrow) \(f.filesDone) of \(files(f.files)) · \(amount(f.done, f.bytes)) · \(pct)%")
+        }
+        if f.allPaused {
+            let paused = Text("Paused").foregroundStyle(.orange)
+            return Text("\(paused) · \(files(f.left)) left · \(Format.size(f.leftBytes))")
+        }
+        if f.paused > 0 {
+            return Text(verbatim: "\(f.paused) paused · \(f.left - f.paused) waiting")
+        }
+        if item.isRemote {
+            return Text(verbatim: "On PC · \(files(f.left)) · \(Format.size(f.leftBytes))")
+        }
+        return Text(verbatim: "\(f.direction.arrow) \(files(f.left)) waiting · \(Format.size(f.leftBytes))")
+    }
+
     private var bar: (Double, Color)? {
+        if item.isDirectory {
+            guard let f = folder else { return nil }
+            if let dir = f.moving, !f.allPaused { return (f.fraction, dir.color) }
+            if f.paused > 0 && f.done > 0 { return (f.fraction, .gray) }
+            return nil
+        }
         switch state {
         case .moving(let dir, let done, let total):
             return (total > 0 ? Double(done) / Double(total) : 1, dir.color)
@@ -128,6 +163,7 @@ struct FileRow: View {
 
     private var dimmed: Bool {
         guard item.isRemote else { return false }
+        if item.isDirectory { return folder?.moving == nil }
         if case .moving = state { return false }
         return true
     }
@@ -137,24 +173,46 @@ struct FileRow: View {
     }
 
     @ViewBuilder
+    private var folderTrailing: some View {
+        if let f = folder {
+            if f.allPaused {
+                controlButton("play.fill", label: "Resume")
+            } else if f.moving != nil || f.paused > 0 {
+                controlButton("pause.fill", label: "Pause")
+            } else if item.isRemote {
+                stateText("↓ On PC", Direction.down.color)
+            } else {
+                stateText("\(f.direction.arrow) Waiting", f.direction.color)
+            }
+        } else if syncKnown && !item.isRemote {
+            Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .accessibilityLabel("Synced")
+        }
+    }
+
+    @ViewBuilder
     private var trailing: some View {
-        switch state {
-        case .moving:
-            controlButton("pause.fill", label: "Pause")
-        case .paused:
-            controlButton("play.fill", label: "Resume")
-        case .queued(let dir):
-            stateText("\(dir.arrow) Waiting", dir.color)
-        case .waiting(let dir, let remote):
-            stateText(remote ? "↓ On PC" : "\(dir.arrow) Waiting", dir.color)
-        case .synced, .none:
-            if isConflict {
-                SyncBadge(label: .conflict)
-            } else if let activity {
-                SyncBadge(label: activity.label)
-            } else if state == .synced {
-                Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .accessibilityLabel("Synced")
+        if item.isDirectory {
+            folderTrailing
+        } else {
+            switch state {
+            case .moving:
+                controlButton("pause.fill", label: "Pause")
+            case .paused:
+                controlButton("play.fill", label: "Resume")
+            case .queued(let dir):
+                stateText("\(dir.arrow) Waiting", dir.color)
+            case .waiting(let dir, let remote):
+                stateText(remote ? "↓ On PC" : "\(dir.arrow) Waiting", dir.color)
+            case .synced, .none:
+                if isConflict {
+                    SyncBadge(label: .conflict)
+                } else if let activity {
+                    SyncBadge(label: activity.label)
+                } else if state == .synced {
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        .accessibilityLabel("Synced")
+                }
             }
         }
     }
@@ -182,7 +240,7 @@ struct FileRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .opacity(dimmed ? 0.55 : 1)
-                Text(meta)
+                meta
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -339,6 +397,8 @@ struct TotalCard: View {
                 Spacer()
                 if paused {
                     Text("Resumes where it stopped")
+                } else if t.paused > 0 {
+                    Text("\(t.paused) file\(t.paused == 1 ? "" : "s") paused")
                 } else if let speed = model.bytesPerSecond, speed > 0 {
                     Text("\(Format.size(Int64(speed)))/s")
                 }
