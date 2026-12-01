@@ -117,6 +117,17 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(on_pc, [])
 
 
+class TidyTests(unittest.TestCase):
+    def test_loose_files_go_to_their_type_folder(self):
+        moves = w.tidy_moves({"IMG_1.HEIC": (1, S), "Docs/x.pdf": (1, S)}, {"a.ipa": (1, S), "m.ckpt": (1, S)})
+        self.assertEqual(moves, [("IMG_1.HEIC", "Photos & Videos/IMG_1.HEIC"), ("a.ipa", "Apps/a.ipa"),
+                                 ("m.ckpt", "Other/m.ckpt")])
+
+    def test_tidy_avoids_names_already_taken(self):
+        moves = w.tidy_moves({"notes.txt": (1, S), "Documents/notes.txt": (2, S)}, {})
+        self.assertEqual(moves, [("notes.txt", "Documents/notes 2.txt")])
+
+
 class PathTests(unittest.TestCase):
     def test_accepts_normal_paths(self):
         for rel in ["a.txt", "dir/sub/a b (1).jpg", "ünïcode.pdf"]:
@@ -159,6 +170,8 @@ class FolderTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    tidy = False  # most tests use files in the root; TidyServerTests covers sorting
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
@@ -168,7 +181,7 @@ class ServerTests(unittest.TestCase):
         self.notify = patcher.start()
         self.addCleanup(patcher.stop)
         self.server, _ = w.start(self.root, port=0, devices_file=base / "devices.json",
-                                 advertise=False,
+                                 advertise=False, tidy=self.tidy,
                                  on_synced=lambda d, s: self.synced.append((d, s)))
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.token = None
@@ -395,6 +408,26 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 400)
         with self.assertRaises(urllib.error.HTTPError):
             self.call("PUT", "/api/file?path=.hidden", data=b"x", headers={"X-Mtime-Ns": "1"})
+
+
+class TidyServerTests(unittest.TestCase):
+    """Root sorting switched on, as it is by default."""
+    tidy = True
+    setUp = ServerTests.setUp
+    tearDown = ServerTests.tearDown
+    call = ServerTests.call
+    pair = ServerTests.pair
+
+    def test_loose_files_are_sorted_on_both_sides(self):
+        self.pair()
+        (self.root / "report.pdf").write_bytes(b"pdf")
+        _, plan = self.call("POST", "/api/sync/plan", {"files": {"IMG_9.HEIC": [5, 3 * S]}})
+        self.assertTrue((self.root / "Documents" / "report.pdf").exists())
+        self.assertFalse((self.root / "report.pdf").exists())
+        ops = [(a["op"], a["path"], a.get("to")) for a in plan["actions"]]
+        self.assertIn(("rename", "IMG_9.HEIC", "Photos & Videos/IMG_9.HEIC"), ops)
+        self.assertIn(("upload", "Photos & Videos/IMG_9.HEIC", None), ops)
+        self.assertIn(("download", "Documents/report.pdf", None), ops)
 
 
 if __name__ == "__main__":

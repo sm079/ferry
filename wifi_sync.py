@@ -26,6 +26,10 @@ elsewhere on the same side is treated as moved, not deleted and re-added.
 
 On the PC, replaced and deleted files go to the hidden ".replaced" folder.
 
+The root stays tidy: a file that lands directly in it, on either side, is moved
+into a folder for its type ("Photos & Videos", "Documents", "Apps" or "Other",
+the same groups the app filters by). --keep-root turns this off.
+
 Transfers can be paused and resumed: downloads honour "Range: bytes=N-", and
 uploads arrive in chunks (X-Offset / X-Total-Size) collected in the hidden
 ".partial" folder until the file is complete.
@@ -209,6 +213,58 @@ def _match_moves(gone, new, before, after):
         if len(fits) == 1:
             used.add(fits[0])
             moves.append((old, fits[0]))
+    return moves
+
+
+TIDY_FOLDERS = {
+    "Photos & Videos": {
+        "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "tif", "tiff", "bmp", "dng", "raw",
+        "cr2", "cr3", "nef", "arw", "svg", "mov", "mp4", "m4v", "avi", "mkv", "webm", "3gp",
+        "mts", "mp3", "m4a", "wav", "aac", "flac", "aiff", "ogg",
+    },
+    "Documents": {
+        "pdf", "txt", "md", "rtf", "doc", "docx", "pages", "numbers", "key", "xls", "xlsx", "csv",
+        "ppt", "pptx", "epub", "json", "xml", "html", "htm", "log", "odt", "ods", "odp",
+    },
+    "Apps": {"ipa", "apk", "exe", "msi", "dmg", "appx", "msix"},
+}
+OTHER_FOLDER = "Other"
+
+
+def tidy_folder(name):
+    """The folder a loose file of this name belongs in."""
+    ext = PurePosixPath(name).suffix.lower().lstrip(".")
+    for folder, exts in TIDY_FOLDERS.items():
+        if ext in exts:
+            return folder
+    return OTHER_FOLDER
+
+
+def free_name(rel, taken):
+    """'dir/a.txt' -> 'dir/a 2.txt' and so on until the name isn't taken."""
+    if rel not in taken:
+        return rel
+    p = PurePosixPath(rel)
+    suffix = "".join(p.suffixes[-1:])
+    stem = p.name[: len(p.name) - len(suffix)] if suffix else p.name
+    n = 2
+    while True:
+        candidate = str(p.with_name(f"{stem} {n}{suffix}"))
+        if candidate not in taken:
+            return candidate
+        n += 1
+
+
+def tidy_moves(pc, phone):
+    """Moves that put every file sitting directly in the root into its type folder."""
+    taken = set(pc) | set(phone)
+    moves = []
+    for rel in sorted(set(pc) | set(phone)):
+        if "/" in rel:
+            continue
+        target = free_name(f"{tidy_folder(rel)}/{rel}", taken)
+        taken.add(target)
+        moves.append((rel, target))
     return moves
 
 
@@ -406,8 +462,9 @@ class SyncServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address, folder: Folder, devices: Devices, name, on_synced=None):
+    def __init__(self, address, folder: Folder, devices: Devices, name, on_synced=None, tidy=True):
         super().__init__(address, Handler)
+        self.tidy = tidy
         self.folder = folder
         self.devices = devices
         self.pc_name = name
@@ -557,6 +614,18 @@ class Handler(BaseHTTPRequestHandler):
         with folder.lock:
             folder.purge_replaced()
             pc, state = scan(folder.root), folder.load_state(device_id)
+            # keep the root free of loose files, on both sides
+            for old, new in (tidy_moves(pc, phone) if self.server.tidy else []):
+                if old in pc:
+                    if not folder.move(old, new):
+                        continue
+                    pc[new] = pc.pop(old)
+                    log.info("tidied %s -> %s", old, new)
+                if old in phone:
+                    phone[new] = phone.pop(old)
+                    moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": False})
+                if old in state:
+                    state[new] = state.pop(old)
             moved_on_pc, moved_on_phone = detect_moves(pc, phone, state)
             # repeat the phone's moves here
             for old, new in moved_on_phone:
@@ -778,18 +847,18 @@ def default_on_synced(device, summary):
 
 
 def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=True,
-          on_synced=default_on_synced):
+          on_synced=default_on_synced, tidy=True):
     """Start the server in a background thread. Returns (server, advertisement)."""
     store = Folder(folder)
     store.purge_replaced()
     name = pc_name()
     try:
-        server = SyncServer(("0.0.0.0", port), store, Devices(devices_file), name, on_synced)
+        server = SyncServer(("0.0.0.0", port), store, Devices(devices_file), name, on_synced, tidy)
     except OSError:
         if port == 0:
             raise
         log.warning("port %d is busy; using another one", port)
-        server = SyncServer(("0.0.0.0", 0), store, Devices(devices_file), name, on_synced)
+        server = SyncServer(("0.0.0.0", 0), store, Devices(devices_file), name, on_synced, tidy)
     actual = server.server_address[1]
     threading.Thread(target=server.serve_forever, name="wifi-sync", daemon=True).start()
     ad = Advertisement(name, actual) if advertise else None
@@ -801,9 +870,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("folder", nargs="?", default=str(HERE / "share"))
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--keep-root", action="store_true",
+                        help="leave loose files in the folder's root instead of sorting them into folders")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    server, ad = start(Path(args.folder).resolve(), args.port)
+    server, ad = start(Path(args.folder).resolve(), args.port, tidy=not args.keep_root)
     print("Open the PC Transfer app on the iPhone (same Wi-Fi). Ctrl+C to stop.")
     try:
         while True:

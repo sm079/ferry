@@ -42,6 +42,9 @@ On the iPhone, open the app. The first time, it asks to pair: the PC shows a
 - **Nothing is lost by accident:** deleted and replaced files are kept for 30
   days (`.replaced/` in the PC folder), and a side that is suddenly completely
   empty passes on no deletions.
+- **Tidy root:** files never sit loose in the folder's root. Anything that lands
+  there, on either side, is moved into **Photos & Videos**, **Documents**,
+  **Apps** or **Other** (`wifi_sync.py --keep-root` turns this off).
 - **Progress and pausing:** every file shows in the app, synced or not, with a
   progress bar per file and for the whole sync. Files can be paused one at a
   time or all at once, and resume where they stopped.
