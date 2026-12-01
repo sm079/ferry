@@ -12,6 +12,8 @@ enum LinkStatus: Equatable {
     case found
     case notPaired(String)
     case syncing(done: Int, total: Int)
+    /// not reachable over Wi-Fi, but the named PC is syncing this folder over the USB cable
+    case cable(String)
     case failed(String)
 }
 
@@ -73,6 +75,7 @@ final class AppModel {
     @ObservationIgnored private var speedSamples: [(Date, Int64)] = []
     /// the folder Ferry is holding access to (a security-scoped bookmark)
     @ObservationIgnored private var accessing: URL?
+    @ObservationIgnored private var cableWatch: Task<Void, Never>?
 
     init() {
         let fm = FileManager.default
@@ -584,9 +587,52 @@ final class AppModel {
         } catch where isCancellation(error) {
             status = .idle
         } catch {
-            status = .failed(Self.describe(error))
+            if let pc = cablePC() {
+                showCable(pc)
+            } else {
+                status = .failed(Self.describe(error))
+            }
         }
         touched()
+    }
+
+    // MARK: - cable
+
+    /// The PC syncing this folder over the USB cable right now, or nil. While the iPhone is plugged
+    /// in, the PC leaves a note in the folder's .ferry and refreshes it every few seconds.
+    func cablePC() -> String? {
+        guard folderAccess == .ready,
+              let data = try? Data(contentsOf: docs.appendingPathComponent(".ferry/cable.json")),
+              let note = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pc = note["pc"] as? String, let at = note["at"] as? Double,
+              abs(Date.now.timeIntervalSince1970 - at) < 20 else { return nil }
+        return pc
+    }
+
+    /// Wi-Fi can't reach the PC, but the cable is syncing: say so, and keep the list fresh as the
+    /// PC adds and removes files, until the cable goes away.
+    private func showCable(_ pc: String) {
+        status = .cable(pc)
+        // what the last Wi-Fi plan said is waiting is out of date: the cable moves it now
+        pending = [:]
+        pendingKnown = false
+        batch = [:]
+        guard cableWatch == nil else { return }
+        cableWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, case .cable = self.status else { break }
+                if let pc = self.cablePC() {
+                    self.status = .cable(pc)
+                    self.touched()
+                } else {
+                    self.status = .idle
+                    self.touched()
+                    break
+                }
+            }
+            self?.cableWatch = nil
+        }
     }
 
     private static func describe(_ error: Error) -> String {
