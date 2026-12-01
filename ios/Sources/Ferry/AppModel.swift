@@ -79,6 +79,9 @@ final class AppModel {
     /// The PC connected by cable, while its note is fresh.
     private(set) var cablePCName: String?
     @ObservationIgnored private var folderFingerprint: [Int64] = []
+    @ObservationIgnored private var pcWatch: Task<Void, Never>?
+    /// The folder as the last sync left it, to notice changes made outside the app.
+    @ObservationIgnored private var syncedFingerprint: [Int64]?
 
     init() {
         let fm = FileManager.default
@@ -584,6 +587,7 @@ final class AppModel {
             try await flushPendingOps(client)
             try await refreshPlan(client)
             try await runTransfers(client)
+            syncedFingerprint = fingerprint()
             status = .found
         } catch let error as PCError where error.kind == .notPaired {
             // the status already says so
@@ -664,6 +668,10 @@ final class AppModel {
                         self.status = .idle
                         Task { await self.sync() }
                     }
+                } else if let synced = self.syncedFingerprint, !self.isSyncing, self.fingerprint() != synced {
+                    // changed outside the app (say, in the Files app): sync it now
+                    self.syncedFingerprint = nil
+                    await self.sync()
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
@@ -673,6 +681,38 @@ final class AppModel {
     func stopWatchingCable() {
         cableWatch?.cancel()
         cableWatch = nil
+        pcWatch?.cancel()
+        pcWatch = nil
+    }
+
+    /// While the app is open, keeps a request waiting at the PC that it answers as soon as its
+    /// folder changes, and syncs then: what lands on the PC shows up here within a second or two.
+    func watchPC() {
+        guard pcWatch == nil else { return }
+        pcWatch = Task { [weak self] in
+            var seen: UInt64?
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard let base = self.base, let token = self.saved.token else {
+                    try? await Task.sleep(for: .seconds(3)) // not connected yet
+                    continue
+                }
+                let client = PCClient(base: base, token: token)
+                do {
+                    let version = try await client.changes(since: seen)
+                    if let old = seen, version != old {
+                        // let a file finish copying on the PC before fetching it
+                        try? await Task.sleep(for: .seconds(1))
+                        await self.sync()
+                    }
+                    seen = version
+                } catch {
+                    if Task.isCancelled { return }
+                    seen = nil
+                    try? await Task.sleep(for: .seconds(5)) // PC gone, or an older Ferry on it
+                }
+            }
+        }
     }
 
     /// Cheap summary of the folder's contents: number of files, total size, newest change.

@@ -8,8 +8,9 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, StatusCode};
@@ -29,6 +30,38 @@ const PAUSED: &str = "syncing is paused on the PC";
 const CHUNK: usize = 1 << 20;
 const JSON_LIMIT: u64 = 64 << 20;
 
+/// Counts changes in the PC folder, so an open app can wait for the next one (/api/changes).
+#[derive(Default)]
+pub struct Changes {
+    version: Mutex<u64>,
+    bumped: Condvar,
+}
+
+impl Changes {
+    pub fn bump(&self) {
+        *self.version.lock().unwrap() += 1;
+        self.bumped.notify_all();
+    }
+
+    pub fn current(&self) -> u64 {
+        *self.version.lock().unwrap()
+    }
+
+    /// The version once it differs from `since`, or after `wait` at the latest.
+    pub fn wait(&self, since: u64, wait: Duration) -> u64 {
+        let deadline = Instant::now() + wait;
+        let mut version = self.version.lock().unwrap();
+        while *version == since {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            version = self.bumped.wait_timeout(version, left).unwrap().0;
+        }
+        *version
+    }
+}
+
 /// What a running sync shares between the Wi-Fi server, the cable and the panel.
 pub struct Shared {
     pub folder: Arc<Folder>,
@@ -36,6 +69,7 @@ pub struct Shared {
     pub pairing: Arc<Pairing>,
     pub hub: Arc<Hub>,
     pub pc_name: String,
+    pub changes: Arc<Changes>,
 }
 
 pub struct WifiServer {
@@ -105,6 +139,7 @@ fn handle(shared: &Shared, mut request: Request) {
         (Method::Get, "/api/info") => ctx.info(&request),
         (Method::Get, "/api/file") => ctx.get_file(&request),
         (Method::Get, "/api/upload") => ctx.upload_status(&request),
+        (Method::Get, "/api/changes") => ctx.changes(&request),
         (Method::Post, "/api/pair/request") => ctx.pair_request(&mut request),
         (Method::Post, "/api/pair/confirm") => ctx.pair_confirm(&mut request),
         (Method::Post, "/api/sync/plan") => ctx.plan(&mut request),
@@ -334,6 +369,22 @@ impl Ctx<'_> {
         Ok(Response::new(StatusCode(status), headers, Box::new(counted), Some((size - start) as usize), None))
     }
 
+    /// Waits (up to `wait` seconds, at most 30) until the PC folder changes after version
+    /// `since`, so the app, while open, syncs as soon as something changes on the PC. Without
+    /// `since` it answers at once with the current version.
+    fn changes(&self, request: &Request) -> Reply {
+        self.auth(request)?;
+        let changes = &self.shared.changes;
+        let version = match self.query_value("since").and_then(|v| v.parse::<u64>().ok()) {
+            Some(since) => {
+                let wait = self.query_value("wait").and_then(|v| v.parse::<u64>().ok()).unwrap_or(25).min(30);
+                changes.wait(since, Duration::from_secs(wait))
+            }
+            None => changes.current(),
+        };
+        ok(json!({"version": version}))
+    }
+
     /// How much of an upload the PC already has, so a paused upload can carry on.
     fn upload_status(&self, request: &Request) -> Reply {
         let (device_id, _) = self.auth(request)?;
@@ -503,6 +554,7 @@ mod tests {
             pairing: Arc::new(Pairing::default()),
             hub,
             pc_name: "Test PC".into(),
+            changes: Arc::new(Changes::default()),
         });
         let server = WifiServer::start(shared.clone(), 0).unwrap();
         Rig { _tmp: tmp, root, shared, server, token: None, shown }
@@ -722,6 +774,26 @@ mod tests {
         assert_eq!(r.shared.devices.state_key("dev-1"), "FOLDER-1234");
         assert!(r.shared.folder.state_file("FOLDER-1234").exists());
         assert!(!r.shared.folder.state_file("dev-1").exists());
+    }
+
+    #[test]
+    fn an_open_app_hears_about_changes_at_once() {
+        let mut r = rig();
+        r.pair();
+        let get = |path: &str| -> i64 { r.req("GET", path).call().unwrap().into_json::<Value>().unwrap()["version"].as_i64().unwrap() };
+        assert_eq!(get("/api/changes"), 0); // without `since`: at once
+        let started = Instant::now();
+        assert_eq!(get("/api/changes?since=0&wait=1"), 0); // nothing changed: after the wait
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        let changes = r.shared.changes.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            changes.bump();
+        });
+        let started = Instant::now();
+        assert_eq!(get("/api/changes?since=0&wait=10"), 1); // a change: right away
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(r.req("GET", "/api/changes").set("Authorization", "Bearer nope").call().unwrap_err().kind(), ureq::ErrorKind::HTTP);
     }
 
     #[test]
