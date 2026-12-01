@@ -307,7 +307,7 @@ struct SyncCard: View {
         case .failed: return .red
         case .notPaired: return .orange
         case .looking, .idle: return model.isSyncing ? .green : .gray
-        case .found, .syncing: return .green
+        case .found, .syncing, .cable: return .green
         }
     }
 
@@ -327,6 +327,9 @@ struct SyncCard: View {
             return "\(name) found"
         case .notPaired(let pc):
             return "Tap to pair with \(pc)"
+        case .cable(let pc):
+            let name = pc == model.saved.pcName ? model.pcDisplayName : pc
+            return "Connected to \(name) by cable"
         case .failed(let message):
             return message
         }

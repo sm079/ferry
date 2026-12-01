@@ -1,6 +1,6 @@
 [package]
 name = "ferry"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ferry for Windows: keeps a PC folder and an iPhone folder the same, over Wi-Fi and the cable"
 edition = "2021"
 publish = false
@@ -25,6 +25,8 @@ chrono = "0.4"
 log = "0.4"
 # finding the PC on the network without Apple's Bonjour
 mdns-sd = "0.13"
+# changes in the PC folder, so the cable syncs them at once
+notify = "8"
 # the iPhone over USB: usbmux plists and lockdown's TLS
 plist = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
