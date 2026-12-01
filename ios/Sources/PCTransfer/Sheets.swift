@@ -321,7 +321,7 @@ struct SettingsView: View {
                     LabeledContent("Files app", value: "On My iPhone › PC Transfer")
                     LabeledContent("Version", value: version)
                 } footer: {
-                    Text("Needs the PC and iPhone on the same Wi-Fi. Files replaced by a sync are kept for 30 days.")
+                    Text("Needs the PC and iPhone on the same Wi-Fi. Deleted and replaced files are kept for 30 days.")
                 }
             }
             .navigationTitle("Settings")

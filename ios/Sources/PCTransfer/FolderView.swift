@@ -35,7 +35,11 @@ struct FolderView: View {
 
     private var items: [FileItem] {
         let filtered = loaded.filter { item in
-            (filter == .all || (!item.isDirectory && filter.matches(item.kind)))
+            switch filter {
+            case .all: true
+            case .notSynced: !item.isDirectory && model.isPending(item.rel)
+            default: !item.isDirectory && filter.matches(item.kind)
+            }
         }
         return sortItems(filtered, by: sortKey, ascending: ascending, foldersFirst: foldersFirst)
     }
@@ -72,7 +76,7 @@ struct FolderView: View {
 
     private var withAlerts: some View {
         core
-        .quickLookPreview($previewURL, in: items.filter { !$0.isDirectory }.map(\.url))
+        .quickLookPreview($previewURL, in: items.filter { !$0.isDirectory && !$0.isRemote }.map(\.url))
         .alert("Rename", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newName)
                 .textInputAutocapitalization(.never)
@@ -109,8 +113,9 @@ struct FolderView: View {
 
     private func load() {
         loaded = search.isEmpty
-            ? model.entries(in: path)
-            : model.allFiles(under: path).filter { $0.name.localizedStandardContains(search) }
+            ? model.entries(in: path) + model.remoteEntries(in: path)
+            : (model.allFiles(under: path) + model.remoteFiles(under: path))
+                .filter { $0.name.localizedStandardContains(search) }
         selection.formIntersection(Set(loaded.map(\.id)))
     }
 
@@ -124,8 +129,12 @@ struct FolderView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
             if isRoot {
-                StatusPill {
-                    if case .notPaired = model.status { showPairing = true } else { showSettings = true }
+                if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
+                    TotalCard()
+                } else {
+                    StatusPill {
+                        if case .notPaired = model.status { showPairing = true } else { showSettings = true }
+                    }
                 }
             }
             searchRow
@@ -258,22 +267,25 @@ struct FolderView: View {
 
     @ViewBuilder
     private func row(_ item: FileItem) -> some View {
-        let content = FileRow(item: item, activity: model.activity(for: item.rel), isConflict: isUnresolved(item))
+        let content = FileRow(item: item, activity: model.recentActivity(for: item.rel), isConflict: isUnresolved(item),
+                              state: model.transferState(for: item)) { model.togglePause(item.rel) }
         Group {
             if item.isDirectory && !selecting {
                 NavigationLink(value: item.rel) { content }
             } else {
-                Button { open(item) } label: { content }
-                    .buttonStyle(.plain)
+                content.onTapGesture { open(item) }
             }
         }
         .tag(item.id)
+        .selectionDisabled(item.isRemote)
         .contextMenu { menu(for: item) }
         .swipeActions(edge: .trailing) {
-            Button(role: .destructive) { model.delete([item]) } label: { Label("Delete", systemImage: "trash") }
-            if !item.isDirectory {
-                ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
-                    .tint(.blue)
+            if !item.isRemote {
+                Button(role: .destructive) { model.delete([item]) } label: { Label("Delete", systemImage: "trash") }
+                if !item.isDirectory {
+                    ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
+                        .tint(.blue)
+                }
             }
         }
     }
@@ -310,8 +322,18 @@ struct FolderView: View {
                             .foregroundStyle(selected ? Color.accentColor : .white)
                             .shadow(radius: 2)
                             .padding(6)
-                    } else if let label = isUnresolved(item) ? SyncLabel.conflict : model.activity(for: item.rel)?.label {
+                    } else if let label = isUnresolved(item) ? SyncLabel.conflict : model.recentActivity(for: item.rel)?.label {
                         SyncBadge(label: label).padding(6)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    switch model.transferState(for: item) {
+                    case .moving(let dir, let done, let total):
+                        ThinBar(fraction: total > 0 ? Double(done) / Double(total) : 1, color: dir.color).padding(8)
+                    case .paused(_, let done, let total) where done > 0:
+                        ThinBar(fraction: total > 0 ? Double(done) / Double(total) : 0, color: .gray).padding(8)
+                    default:
+                        EmptyView()
                     }
                 }
             Text(item.name)
@@ -356,7 +378,12 @@ struct FolderView: View {
 
     private func open(_ item: FileItem) {
         if selecting {
+            guard !item.isRemote else { return }
             if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }
+            return
+        }
+        if item.isRemote {
+            model.transferNow(item.rel)
             return
         }
         if isUnresolved(item), let pair = model.conflictPair(for: item.rel) {
@@ -369,7 +396,32 @@ struct FolderView: View {
     // MARK: - menus
 
     @ViewBuilder
+    private func pauseButton(for item: FileItem) -> some View {
+        switch model.transferState(for: item) {
+        case .moving, .queued, .waiting:
+            Button { model.togglePause(item.rel) } label: { Label("Pause", systemImage: "pause") }
+        case .paused:
+            Button { model.togglePause(item.rel) } label: { Label("Resume", systemImage: "play") }
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
     private func menu(for item: FileItem) -> some View {
+        if item.isRemote {
+            if !item.isDirectory {
+                Button { model.transferNow(item.rel) } label: { Label("Download now", systemImage: "arrow.down.circle") }
+                pauseButton(for: item)
+            }
+        } else {
+            localMenu(for: item)
+        }
+    }
+
+    @ViewBuilder
+    private func localMenu(for item: FileItem) -> some View {
+        pauseButton(for: item)
         if !item.isDirectory {
             Button { previewURL = item.url } label: { Label("Quick Look", systemImage: "eye") }
             ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
@@ -383,7 +435,7 @@ struct FolderView: View {
         Button { info = item } label: { Label("Info", systemImage: "info.circle") }
         Divider()
         Button(role: .destructive) { model.delete([item]) } label: {
-            Label("Delete from iPhone", systemImage: "trash")
+            Label("Delete", systemImage: "trash")
         }
     }
 
@@ -404,21 +456,7 @@ struct FolderView: View {
                 if selecting {
                     selectionBar
                 } else {
-                    Button { Task { await model.sync() } } label: {
-                        HStack(spacing: 10) {
-                            if model.isSyncing {
-                                ProgressView().tint(.white)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text(model.isSyncing ? "Syncing…" : "Sync now")
-                        }
-                        .font(.headline)
-                        .padding(.horizontal, 16)
-                        .frame(height: 50)
-                    }
-                    .buttonStyle(.glassProminent)
-                    .disabled(model.isSyncing)
+                    syncButton
 
                     Menu {
                         Button { showPhotos = true } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
@@ -436,6 +474,34 @@ struct FolderView: View {
             }
         }
         .padding(.bottom, 8)
+    }
+
+    private func barLabel(_ text: String, _ symbol: String, spinning: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            if spinning { ProgressView().tint(.white) } else { Image(systemName: symbol) }
+            Text(text)
+        }
+        .font(.headline)
+        .padding(.horizontal, 16)
+        .frame(height: 50)
+    }
+
+    @ViewBuilder
+    private var syncButton: some View {
+        if model.saved.pausedAll && !model.pending.isEmpty {
+            Button { model.resumeAll() } label: { barLabel("Resume all", "play.fill") }
+                .buttonStyle(.glassProminent)
+        } else if model.hasTransfers {
+            Button { model.pauseAll() } label: { barLabel("Pause all", "pause.fill") }
+                .buttonStyle(.glass)
+        } else if model.isSyncing {
+            Button {} label: { barLabel("Syncing…", "", spinning: true) }
+                .buttonStyle(.glassProminent)
+                .disabled(true)
+        } else {
+            Button { Task { await model.sync() } } label: { barLabel("Sync now", "arrow.triangle.2.circlepath") }
+                .buttonStyle(.glassProminent)
+        }
     }
 
     private var selectionBar: some View {

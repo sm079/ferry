@@ -7,6 +7,8 @@ enum SyncLabel: String, Codable {
     case toPhone = "to_phone"
     case updated
     case conflict
+    case moved
+    case deleted
 
     var title: String {
         switch self {
@@ -14,8 +16,35 @@ enum SyncLabel: String, Codable {
         case .toPhone: "To iPhone"
         case .updated: "Updated"
         case .conflict: "Kept both"
+        case .moved: "Moved"
+        case .deleted: "Deleted"
         }
     }
+}
+
+enum Direction: String, Codable {
+    case down, up
+}
+
+/// A file the last plan said still has to move.
+struct PendingTransfer: Equatable {
+    let path: String
+    let direction: Direction
+    let size: Int64
+    let mtime: Int64
+    let label: SyncLabel
+}
+
+/// How a file's sync looks right now, for its row.
+enum TransferState: Equatable {
+    case none
+    case synced
+    /// waiting for the next sync; `remote` when the file is only on the PC so far
+    case waiting(Direction, remote: Bool)
+    /// waiting its turn in the running sync
+    case queued(Direction)
+    case moving(Direction, done: Int64, total: Int64)
+    case paused(Direction, done: Int64, total: Int64)
 }
 
 struct Activity: Codable, Equatable {
@@ -43,6 +72,9 @@ struct SavedState: Codable {
     /// iPhone copy path -> original path, for files kept both ways until resolved
     var conflicts: [String: String] = [:]
     var pendingOps: [PendingOp] = []
+    /// files paused one by one, and "Pause all"
+    var paused: Set<String> = []
+    var pausedAll = false
 
     init() {}
 
@@ -57,6 +89,8 @@ struct SavedState: Codable {
         activity = try c.decodeIfPresent([String: Activity].self, forKey: .activity) ?? [:]
         conflicts = try c.decodeIfPresent([String: String].self, forKey: .conflicts) ?? [:]
         pendingOps = try c.decodeIfPresent([PendingOp].self, forKey: .pendingOps) ?? []
+        paused = try c.decodeIfPresent(Set<String>.self, forKey: .paused) ?? []
+        pausedAll = try c.decodeIfPresent(Bool.self, forKey: .pausedAll) ?? false
     }
 }
 
@@ -95,12 +129,13 @@ enum FileKind: String, CaseIterable {
 
 /// The filter buttons under the search bar.
 enum KindFilter: String, CaseIterable, Identifiable {
-    case all, media, documents, apps, other
+    case all, notSynced, media, documents, apps, other
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .all: "All"
+        case .notSynced: "Not synced"
         case .media: "Photos & Videos"
         case .documents: "Documents"
         case .apps: "Apps"
@@ -110,7 +145,7 @@ enum KindFilter: String, CaseIterable, Identifiable {
 
     func matches(_ kind: FileKind) -> Bool {
         switch self {
-        case .all: true
+        case .all, .notSynced: true
         case .media: kind == .photo || kind == .video
         case .documents: kind == .document
         case .apps: kind == .app
@@ -153,6 +188,8 @@ struct FileItem: Identifiable, Hashable {
     let size: Int64
     let modified: Date
     let kind: FileKind
+    /// only on the PC so far (shown dimmed until downloaded)
+    var isRemote = false
 
     var id: String { rel }
     var name: String { url.lastPathComponent }

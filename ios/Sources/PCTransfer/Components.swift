@@ -15,6 +15,11 @@ extension FileKind {
     }
 }
 
+extension Direction {
+    var color: Color { self == .down ? .blue : .green }
+    var arrow: String { self == .down ? "↓" : "↑" }
+}
+
 struct FileIcon: View {
     let kind: FileKind
     var size: CGFloat = 34
@@ -40,6 +45,8 @@ struct SyncBadge: View {
         case .toPhone: .blue
         case .updated: .orange
         case .conflict: .red
+        case .moved: .purple
+        case .deleted: .gray
         }
     }
 
@@ -54,35 +61,125 @@ struct SyncBadge: View {
     }
 }
 
+/// A thin progress bar.
+struct ThinBar: View {
+    let fraction: Double
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(.primary.opacity(0.1))
+                Capsule().fill(color).frame(width: max(0, min(1, fraction)) * geo.size.width)
+            }
+        }
+        .frame(height: 4)
+    }
+}
+
 struct FileRow: View {
     let item: FileItem
     let activity: Activity?
     let isConflict: Bool
+    let state: TransferState
+    var togglePause: () -> Void = {}
+
+    private func amount(_ done: Int64, _ total: Int64) -> String {
+        "\(Format.size(done)) of \(Format.size(total))"
+    }
 
     private var meta: String {
-        if item.isDirectory { return "Folder" }
-        if isConflict { return Format.shortDate(item.modified) + " · changed on both" }
-        return Format.shortDate(item.modified) + " · " + Format.size(item.size)
+        if item.isDirectory { return item.isRemote ? "On PC" : "Folder" }
+        switch state {
+        case .moving(let dir, let done, let total):
+            let pct = total > 0 ? Int(Double(done) / Double(total) * 100) : 100
+            return "\(dir.arrow) \(amount(done, total)) · \(pct)%"
+        case .paused(_, let done, let total):
+            return done > 0 ? "Paused · \(amount(done, total))" : "Paused · \(Format.size(total))"
+        case .queued:
+            return "Next · " + Format.size(item.size)
+        case .waiting(_, let remote) where remote:
+            return "On PC · " + Format.size(item.size)
+        default:
+            if isConflict { return Format.shortDate(item.modified) + " · changed on both" }
+            return Format.shortDate(item.modified) + " · " + Format.size(item.size)
+        }
+    }
+
+    private var bar: (Double, Color)? {
+        switch state {
+        case .moving(let dir, let done, let total):
+            return (total > 0 ? Double(done) / Double(total) : 1, dir.color)
+        case .paused(_, let done, let total) where done > 0:
+            return (total > 0 ? Double(done) / Double(total) : 0, .gray)
+        default:
+            return nil
+        }
+    }
+
+    private var dimmed: Bool {
+        guard item.isRemote else { return false }
+        if case .moving = state { return false }
+        return true
+    }
+
+    private func stateText(_ text: String, _ color: Color) -> some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(color).fixedSize()
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        switch state {
+        case .moving:
+            controlButton("pause.fill")
+        case .paused:
+            controlButton("play.fill")
+        case .queued(let dir):
+            stateText("\(dir.arrow) Waiting", dir.color)
+        case .waiting(let dir, let remote):
+            stateText(remote ? "↓ On PC" : "\(dir.arrow) Waiting", dir.color)
+        case .synced, .none:
+            if isConflict {
+                SyncBadge(label: .conflict)
+            } else if let activity {
+                SyncBadge(label: activity.label)
+            } else if state == .synced {
+                Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func controlButton(_ symbol: String) -> some View {
+        Button(action: togglePause) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .bold))
+                .frame(width: 30, height: 30)
+                .background(.primary.opacity(0.08), in: Circle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.primary)
     }
 
     var body: some View {
         HStack(spacing: 12) {
             FileIcon(kind: item.kind)
+                .opacity(dimmed ? 0.55 : 1)
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.name)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .opacity(dimmed ? 0.55 : 1)
                 Text(meta)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .monospacedDigit()
+                if let (fraction, color) = bar {
+                    ThinBar(fraction: fraction, color: color).padding(.top, 4)
+                }
             }
             Spacer(minLength: 8)
-            if isConflict {
-                SyncBadge(label: .conflict)
-            } else if let activity {
-                SyncBadge(label: activity.label)
-            }
+            trailing
         }
         .contentShape(Rectangle())
     }
@@ -105,8 +202,9 @@ struct Thumbnail: View {
         }
         .frame(width: side, height: side)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .opacity(item.isRemote ? 0.55 : 1)
         .task(id: item.modified) {
-            guard !item.isDirectory else { return }
+            guard !item.isDirectory, !item.isRemote else { return }
             let request = QLThumbnailGenerator.Request(
                 fileAt: item.url, size: CGSize(width: side, height: side),
                 scale: scale, representationTypes: .thumbnail)
@@ -137,13 +235,13 @@ struct StatusPill: View {
             return model.isPaired ? "Not connected" : "Looking for your PC…"
         case .looking:
             return "Looking for your PC…"
-        case .found:
+        case .found, .syncing:
+            if let waiting = model.pendingSummary { return "\(name) · \(waiting)" }
+            if model.isSyncing { return "Syncing with \(name)…" }
             if let last = model.saved.lastSync { return "\(name) found · synced \(Format.ago(last))" }
             return "\(name) found"
         case .notPaired(let pc):
             return "Tap to pair with \(pc)"
-        case .syncing(let done, let total):
-            return total > 0 ? "Syncing \(min(done + 1, total)) of \(total)…" : "Syncing…"
         case .failed(let message):
             return message
         }
@@ -168,5 +266,95 @@ struct StatusPill: View {
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .capsule)
+    }
+}
+
+/// The whole sync's progress: replaces the pill while files move or are paused.
+struct TotalCard: View {
+    @Environment(AppModel.self) private var model
+
+    private func timeLeft(_ seconds: Double) -> String {
+        if seconds < 60 { return "less than a minute left" }
+        let minutes = Int((seconds / 60).rounded())
+        if minutes < 60 { return "about \(minutes) min left" }
+        let hours = Double(minutes) / 60
+        return String(format: "about %.1f h left", hours)
+    }
+
+    var body: some View {
+        let t = model.totals
+        let paused = model.saved.pausedAll
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                if paused {
+                    Text("Paused · \(t.filesDone) of \(t.files) done").foregroundStyle(.orange)
+                } else {
+                    Text("Syncing \(min(t.filesDone + 1, t.files)) of \(t.files)")
+                }
+                Spacer()
+                Group {
+                    if paused {
+                        Text("\(Format.size(t.bytes - t.done)) left")
+                    } else if let speed = model.bytesPerSecond, speed > 0 {
+                        Text(timeLeft(Double(t.bytes - t.done) / speed))
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            .font(.headline)
+
+            GeometryReader { geo in
+                let total = max(Double(t.bytes), 1)
+                HStack(spacing: 0) {
+                    if paused {
+                        Rectangle().fill(.gray).frame(width: geo.size.width * Double(t.done) / total)
+                    } else {
+                        Rectangle().fill(.blue).frame(width: geo.size.width * Double(t.downDone) / total)
+                        Rectangle().fill(.green).frame(width: geo.size.width * Double(t.upDone) / total)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .background(.primary.opacity(0.1))
+                .clipShape(Capsule())
+            }
+            .frame(height: 8)
+            .padding(.top, 10)
+
+            HStack {
+                Text("\(Format.size(t.done)) of \(Format.size(t.bytes))")
+                Spacer()
+                if paused {
+                    Text("Resumes where it stopped")
+                } else if let speed = model.bytesPerSecond, speed > 0 {
+                    Text("\(Format.size(Int64(speed)))/s")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .padding(.top, 8)
+
+            if !paused && t.downBytes > 0 && t.upBytes > 0 {
+                HStack(spacing: 14) {
+                    legend(.blue, "↓ \(Format.size(t.downDone)) of \(Format.size(t.downBytes))")
+                    legend(.green, "↑ \(Format.size(t.upDone)) of \(Format.size(t.upBytes))")
+                }
+                .padding(.top, 8)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .glassEffect(.regular, in: .rect(cornerRadius: 26))
+    }
+
+    private func legend(_ color: Color, _ text: String) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(text)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
     }
 }

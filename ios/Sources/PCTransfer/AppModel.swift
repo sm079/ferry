@@ -1,4 +1,5 @@
 import BackgroundTasks
+import CryptoKit
 import Foundation
 import Observation
 import SwiftUI
@@ -21,11 +22,17 @@ enum ConflictChoice { case keepPC, keepPhone, keepBoth }
 final class AppModel {
     static let refreshTaskID = "dev.pctransfer.app.refresh"
     static let keepReplaced: TimeInterval = 30 * 24 * 3600
+    static let keepPartial: TimeInterval = 7 * 24 * 3600
+    static let maxParallel = 2
+    static let uploadChunk = 8 << 20
+    /// how long a badge like "To PC" stays before the file just shows as synced
+    static let badgeLifetime: TimeInterval = 24 * 3600
 
     let docs: URL
     private let support: URL
     private let stateURL: URL
     private let replacedURL: URL
+    private let partialURL: URL
 
     private(set) var saved: SavedState
     private(set) var status: LinkStatus = .idle
@@ -36,7 +43,28 @@ final class AppModel {
     var pairingRequest: String?
     var alert: String?
 
+    /// What still has to move, from the last plan, by path.
+    private(set) var pending: [String: PendingTransfer] = [:]
+    /// True once a plan has come back, so files not pending can be shown as synced.
+    private(set) var pendingKnown = false
+    /// Files moving right now.
+    private(set) var activePaths: Set<String> = []
+    /// Bytes done per file in the current (or last paused) sync, for the bars and the total.
+    private(set) var progress: [String: Int64] = [:]
+    /// The transfers the current sync started with, for the totals.
+    private(set) var batch: [String: PendingTransfer] = [:]
+    private(set) var batchDone: Set<String> = []
+    private(set) var bytesPerSecond: Double?
+
     @ObservationIgnored private var base: URL?
+    @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var wakeUp: AsyncStream<Void>.Continuation?
+    @ObservationIgnored private var priority: [String] = []
+    @ObservationIgnored private var failedThisRun: Set<String> = []
+    @ObservationIgnored private var runReceived: [(String, Int64, Int64)] = []
+    @ObservationIgnored private var runSummary: [String: Int] = [:]
+    @ObservationIgnored private var runError: Error?
+    @ObservationIgnored private var speedSamples: [(Date, Int64)] = []
 
     init() {
         let fm = FileManager.default
@@ -44,7 +72,9 @@ final class AppModel {
         support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateURL = support.appendingPathComponent("state.json")
         replacedURL = support.appendingPathComponent("Replaced", isDirectory: true)
+        partialURL = support.appendingPathComponent("Partial", isDirectory: true)
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: partialURL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
         saved = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: stateURL))) ?? SavedState()
         save()
@@ -136,6 +166,45 @@ final class AppModel {
         return out
     }
 
+    /// Files only on the PC so far, shown dimmed in `folder` (and folders that only exist on the PC).
+    func remoteEntries(in folder: String) -> [FileItem] {
+        let fm = FileManager.default
+        let prefix = folder.isEmpty ? "" : folder + "/"
+        var out: [FileItem] = []
+        var folders: Set<String> = []
+        for item in pending.values where item.direction == .down && item.path.hasPrefix(prefix) {
+            guard !fm.fileExists(atPath: url(for: item.path).path) else { continue }
+            let rest = item.path.dropFirst(prefix.count)
+            if let slash = rest.firstIndex(of: "/") {
+                let sub = prefix + rest[..<slash]
+                if !fm.fileExists(atPath: url(for: sub).path) { folders.insert(sub) }
+            } else {
+                out.append(remoteItem(item))
+            }
+        }
+        for sub in folders {
+            out.append(FileItem(rel: sub, url: url(for: sub), isDirectory: true, size: 0, modified: .distantPast,
+                                kind: .folder, isRemote: true))
+        }
+        return out
+    }
+
+    /// Every PC-only file under `folder`, for search.
+    func remoteFiles(under folder: String) -> [FileItem] {
+        let prefix = folder.isEmpty ? "" : folder + "/"
+        return pending.values
+            .filter { $0.direction == .down && $0.path.hasPrefix(prefix)
+                && !FileManager.default.fileExists(atPath: url(for: $0.path).path) }
+            .map(remoteItem)
+    }
+
+    private func remoteItem(_ item: PendingTransfer) -> FileItem {
+        let u = url(for: item.path)
+        return FileItem(rel: item.path, url: u, isDirectory: false, size: item.size,
+                        modified: Date(timeIntervalSince1970: Double(item.mtime) / 1e9),
+                        kind: FileKind(url: u, isDirectory: false), isRemote: true)
+    }
+
     /// Every folder, for "Move to Folder".
     func allFolders() -> [String] {
         guard let e = FileManager.default.enumerator(
@@ -148,6 +217,66 @@ final class AppModel {
     }
 
     func activity(for rel: String) -> Activity? { saved.activity[rel] }
+
+    /// A recent badge worth showing ("To PC", "Moved"...), or nil once it's old.
+    func recentActivity(for rel: String) -> Activity? {
+        guard let a = saved.activity[rel], Date.now.timeIntervalSince(a.date) < Self.badgeLifetime else { return nil }
+        return a
+    }
+
+    func isPending(_ rel: String) -> Bool { pending[rel] != nil }
+
+    func transferState(for item: FileItem) -> TransferState {
+        guard !item.isDirectory else { return .none }
+        guard let p = pending[item.rel] else { return pendingKnown ? .synced : .none }
+        let done = progress[item.rel] ?? partialSize(p)
+        if activePaths.contains(item.rel) { return .moving(p.direction, done: done, total: p.size) }
+        if saved.pausedAll || saved.paused.contains(item.rel) { return .paused(p.direction, done: done, total: p.size) }
+        if isSyncing && batch[item.rel] != nil { return .queued(p.direction) }
+        return .waiting(p.direction, remote: item.isRemote)
+    }
+
+    struct Totals {
+        var files = 0, filesDone = 0
+        var bytes: Int64 = 0, done: Int64 = 0
+        var downBytes: Int64 = 0, downDone: Int64 = 0
+        var upBytes: Int64 = 0, upDone: Int64 = 0
+    }
+
+    var totals: Totals {
+        var t = Totals()
+        for (path, item) in batch {
+            let finished = batchDone.contains(path)
+            let done = finished ? item.size : min(progress[path] ?? 0, item.size)
+            t.files += 1
+            if finished { t.filesDone += 1 }
+            t.bytes += item.size
+            t.done += done
+            if item.direction == .down {
+                t.downBytes += item.size
+                t.downDone += done
+            } else {
+                t.upBytes += item.size
+                t.upDone += done
+            }
+        }
+        return t
+    }
+
+    /// "3 to download, 1 to upload · 1.4 GB", or nil when nothing is waiting.
+    var pendingSummary: String? {
+        guard !pending.isEmpty else { return nil }
+        let down = pending.values.filter { $0.direction == .down }.count
+        let up = pending.values.filter { $0.direction == .up }.count
+        var parts: [String] = []
+        if down > 0 { parts.append("\(down) to download") }
+        if up > 0 { parts.append("\(up) to upload") }
+        let bytes = pending.values.reduce(Int64(0)) { $0 + $1.size }
+        return parts.joined(separator: ", ") + " · " + Format.size(bytes)
+    }
+
+    /// True while files are actually moving (or waiting their turn) in a sync.
+    var hasTransfers: Bool { !activePaths.isEmpty || (isSyncing && batchDone.count < batch.count) }
 
     func isConflictCopy(_ rel: String) -> Bool { saved.conflicts[rel] != nil }
 
@@ -232,7 +361,7 @@ final class AppModel {
     // MARK: - syncing
 
     func sync() async {
-        guard !isSyncing else { return }
+        guard !isSyncing else { wake(); return }
         isSyncing = true
         let task = UIApplication.shared.beginBackgroundTask(withName: "sync")
         defer {
@@ -242,11 +371,12 @@ final class AppModel {
         do {
             let client = try await connect()
             try await flushPendingOps(client)
-            try await runPlan(client)
-            if case .syncing = status { status = .found }
+            try await refreshPlan(client)
+            try await runTransfers(client)
+            status = .found
         } catch let error as PCError where error.kind == .notPaired {
             // the status already says so
-        } catch is CancellationError {
+        } catch where isCancellation(error) {
             status = .idle
         } catch {
             status = .failed(Self.describe(error))
@@ -256,13 +386,7 @@ final class AppModel {
 
     private static func describe(_ error: Error) -> String {
         if let pc = error as? PCError { return pc.message }
-        if let url = error as? URLError {
-            switch url.code {
-            case .timedOut, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet:
-                return "Lost the connection to the PC."
-            default: break
-            }
-        }
+        if isConnectionLoss(error) { return "Lost the connection to the PC." }
         return error.localizedDescription
     }
 
@@ -284,16 +408,19 @@ final class AppModel {
         return files
     }
 
-    private func runPlan(_ client: PCClient) async throws {
+    private func localMeta(_ rel: String) -> (Int64, Int64)? {
+        guard let item = item(at: url(for: rel)), !item.isDirectory else { return nil }
+        return (item.size, Self.ns(item.modified))
+    }
+
+    /// Asks the PC what to do, carries out the quick parts (renames, moves, deletes) and
+    /// records the transfers as pending.
+    private func refreshPlan(_ client: PCClient) async throws {
         let local = scanForSync()
         let plan = try await client.plan(files: local)
         let fm = FileManager.default
-        let total = plan.actions.filter { $0.op != "rename" }.count
-        var done = 0
-        var received: [(String, Int64, Int64)] = []
-        var summary: [String: Int] = [:]
-        var failed = 0
-        status = .syncing(done: 0, total: total)
+        var next: [String: PendingTransfer] = [:]
+        runSummary = [:]
 
         for action in plan.actions {
             do {
@@ -303,52 +430,317 @@ final class AppModel {
                     let dest = url(for: to)
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.moveItem(at: url(for: action.path), to: dest)
-                    update { $0.conflicts[to] = action.path }
-                    summary["conflicts", default: 0] += 1
-                    continue
+                    if action.label == .conflict {
+                        update { $0.conflicts[to] = action.path }
+                        runSummary["conflicts", default: 0] += 1
+                    } else {
+                        if action.prune == true { pruneEmptyParents(of: action.path) }
+                        renameRecords(from: action.path, to: to)
+                        runSummary["moved", default: 0] += 1
+                    }
+                case "moved_on_pc":
+                    guard let to = action.to else { continue }
+                    renameRecords(from: action.path, to: to)
+                case "delete":
+                    if fm.fileExists(atPath: url(for: action.path).path) {
+                        try setAside(action.path)
+                        pruneEmptyParents(of: action.path)
+                    }
+                    forget(action.path)
+                    runSummary["deleted", default: 0] += 1
+                case "deleted_on_pc":
+                    forget(action.path)
                 case "upload":
-                    let file = url(for: action.path)
-                    let mtime = local[action.path]?[1] ?? Self.ns(item(at: file)?.modified ?? .now)
-                    try await client.upload(file: file, path: action.path, mtimeNs: mtime)
-                    if action.label == .toPC { summary["to_pc", default: 0] += 1 }
+                    let meta: (Int64, Int64)? = local[action.path].map { ($0[0], $0[1]) } ?? localMeta(action.path)
+                    guard let (size, mtime) = meta else { continue }
+                    next[action.path] = PendingTransfer(path: action.path, direction: .up, size: size, mtime: mtime,
+                                                        label: action.label)
                 case "download":
-                    let (tmp, headerMtime) = try await client.download(path: action.path)
-                    let mtime = headerMtime ?? action.mtime ?? Self.ns(.now)
-                    let dest = url(for: action.path)
-                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dest.path) { try setAside(action.path) }
-                    try fm.moveItem(at: tmp, to: dest)
-                    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(mtime) / 1e9)],
-                                         ofItemAtPath: dest.path)
-                    let size = Int64((try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                    received.append((action.path, size, mtime))
-                    if action.label == .toPhone { summary["to_phone", default: 0] += 1 }
+                    next[action.path] = PendingTransfer(path: action.path, direction: .down, size: action.size ?? 0,
+                                                        mtime: action.mtime ?? Self.ns(.now), label: action.label)
                 default:
-                    continue
+                    break
                 }
-                if action.label == .updated { summary["updated", default: 0] += 1 }
-                update { $0.activity[action.path] = Activity(label: action.label, date: .now) }
-            } catch let error as URLError {
-                throw error
-            } catch let error as PCError where error.kind == .notPaired {
-                throw error
             } catch {
-                failed += 1
+                runSummary["failed", default: 0] += 1
             }
-            done += 1
-            status = .syncing(done: done, total: total)
-            touched()
         }
-        if failed > 0 { summary["failed"] = failed }
-        try await client.done(received: received, summary: summary)
-        update { $0.lastSync = .now }
-        if failed > 0 || !plan.skipped.isEmpty {
-            var parts: [String] = []
-            if failed > 0 { parts.append("\(failed) file\(failed == 1 ? "" : "s") couldn't be synced.") }
-            if !plan.skipped.isEmpty {
-                parts.append("\(plan.skipped.count) file name\(plan.skipped.count == 1 ? "" : "s") can't be stored on a PC (for example names with : or ?). Rename \(plan.skipped.count == 1 ? "it" : "them") to sync.")
+        pending = next
+        pendingKnown = true
+        update { $0.paused = $0.paused.filter { next[$0] != nil } }
+        priority.removeAll { next[$0] == nil }
+        cleanPartials(keeping: next)
+        batch = next
+        batchDone = []
+        progress = next.mapValues { partialSize($0) }
+        if !plan.skipped.isEmpty {
+            let n = plan.skipped.count
+            alert = "\(n) file name\(n == 1 ? "" : "s") can't be stored on a PC (for example names with : or ?). Rename \(n == 1 ? "it" : "them") to sync."
+        }
+        touched()
+    }
+
+    /// Runs the pending transfers, a couple at a time, skipping paused ones.
+    private func runTransfers(_ client: PCClient) async throws {
+        runReceived = []
+        runError = nil
+        failedThisRun = []
+        speedSamples = []
+        bytesPerSecond = nil
+        let (events, continuation) = AsyncStream<Void>.makeStream()
+        wakeUp = continuation
+        defer {
+            wakeUp = nil
+            continuation.finish()
+        }
+        var iterator = events.makeAsyncIterator()
+
+        while true {
+            if !saved.pausedAll && runError == nil {
+                for item in nextEligible(limit: Self.maxParallel - tasks.count) { start(item, client) }
             }
-            alert = parts.joined(separator: " ")
+            if tasks.isEmpty { break }
+            _ = await iterator.next()
+        }
+        bytesPerSecond = nil
+
+        let failed = failedThisRun.count
+        if failed > 0 { runSummary["failed", default: 0] += failed }
+        if !runReceived.isEmpty || !runSummary.isEmpty {
+            try? await client.done(received: runReceived, summary: runSummary)
+        }
+        update { $0.lastSync = .now }
+        if let runError { throw runError }
+        if failed > 0 { alert = "\(failed) file\(failed == 1 ? "" : "s") couldn't be synced." }
+    }
+
+    private func nextEligible(limit: Int) -> [PendingTransfer] {
+        guard limit > 0 else { return [] }
+        let candidates = pending.values.filter {
+            tasks[$0.path] == nil && !saved.paused.contains($0.path) && !failedThisRun.contains($0.path)
+        }
+        let ordered = candidates.sorted { a, b in
+            let ia = priority.firstIndex(of: a.path) ?? Int.max
+            let ib = priority.firstIndex(of: b.path) ?? Int.max
+            if ia != ib { return ia < ib }
+            return a.path.localizedStandardCompare(b.path) == .orderedAscending
+        }
+        return Array(ordered.prefix(limit))
+    }
+
+    private func wake() { wakeUp?.yield() }
+
+    private func start(_ item: PendingTransfer, _ client: PCClient) {
+        activePaths.insert(item.path)
+        if batch[item.path] == nil { batch[item.path] = item }
+        tasks[item.path] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                switch item.direction {
+                case .down: try await self.download(item, client)
+                case .up: try await self.upload(item, client)
+                }
+                self.finished(item)
+            } catch where isCancellation(error) {
+                // paused, or the sync is stopping; the partial file stays for later
+            } catch let error as PCError where error.kind == .notPaired {
+                self.stopAll(error)
+            } catch where isConnectionLoss(error) {
+                self.stopAll(error)
+            } catch {
+                self.failedThisRun.insert(item.path)
+            }
+            self.tasks[item.path] = nil
+            self.activePaths.remove(item.path)
+            self.wake()
+        }
+    }
+
+    private func stopAll(_ error: Error) {
+        if runError == nil { runError = error }
+        for task in tasks.values { task.cancel() }
+    }
+
+    private func finished(_ item: PendingTransfer) {
+        pending[item.path] = nil
+        batchDone.insert(item.path)
+        progress[item.path] = item.size
+        priority.removeAll { $0 == item.path }
+        switch item.label {
+        case .toPC: runSummary["to_pc", default: 0] += 1
+        case .toPhone: runSummary["to_phone", default: 0] += 1
+        case .updated: runSummary["updated", default: 0] += 1
+        default: break
+        }
+        update { $0.activity[item.path] = Activity(label: item.label, date: .now) }
+        touched()
+    }
+
+    private func report(_ path: String, _ done: Int64) {
+        progress[path] = done
+        let now = Date()
+        if let last = speedSamples.last, now.timeIntervalSince(last.0) < 0.5 { return }
+        speedSamples.append((now, totals.done))
+        speedSamples.removeAll { now.timeIntervalSince($0.0) > 8 }
+        if let first = speedSamples.first, let last = speedSamples.last, last.0.timeIntervalSince(first.0) > 1 {
+            bytesPerSecond = Double(last.1 - first.1) / last.0.timeIntervalSince(first.0)
+        }
+    }
+
+    private func partialFile(_ item: PendingTransfer) -> URL {
+        let digest = SHA256.hash(data: Data("\(item.path)|\(item.size)|\(item.mtime)".utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined().prefix(24)
+        return partialURL.appendingPathComponent(String(key))
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+    }
+
+    /// Bytes of a paused download already on the phone (uploads are tracked by the PC).
+    private func partialSize(_ item: PendingTransfer) -> Int64 {
+        item.direction == .down ? Self.fileSize(partialFile(item)) : 0
+    }
+
+    private func cleanPartials(keeping next: [String: PendingTransfer]) {
+        let keep = Set(next.values.filter { $0.direction == .down }.map { partialFile($0).lastPathComponent })
+        let fm = FileManager.default
+        let cutoff = Date(timeIntervalSinceNow: -Self.keepPartial)
+        let files = (try? fm.contentsOfDirectory(at: partialURL, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for file in files {
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if !keep.contains(file.lastPathComponent) || modified < cutoff { try? fm.removeItem(at: file) }
+        }
+    }
+
+    private func download(_ item: PendingTransfer, _ client: PCClient) async throws {
+        let fm = FileManager.default
+        let partial = partialFile(item)
+        let have = partialSize(item)
+        let path = item.path
+        let downloader = FileDownloader(request: client.downloadRequest(path: path, offset: have), partial: partial,
+                                        offset: have) { [weak self] done in
+            Task { @MainActor in self?.report(path, done) }
+        }
+        let headerMtime = try await downloader.run()
+        if !fm.fileExists(atPath: partial.path) { fm.createFile(atPath: partial.path, contents: nil) }
+        guard Self.fileSize(partial) == item.size else {
+            try? fm.removeItem(at: partial)
+            throw PCError(kind: .server, message: "The file changed on the PC while it was downloading.")
+        }
+        let mtime = headerMtime ?? item.mtime
+        let dest = url(for: path)
+        try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: dest.path) { try setAside(path) }
+        try fm.moveItem(at: partial, to: dest)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(mtime) / 1e9)], ofItemAtPath: dest.path)
+        runReceived.append((path, item.size, mtime))
+    }
+
+    private func upload(_ item: PendingTransfer, _ client: PCClient) async throws {
+        let file = url(for: item.path)
+        // the file may have changed since the plan; send what's there now
+        let (size, mtime) = localMeta(item.path) ?? (item.size, item.mtime)
+        let path = item.path
+        var offset = try await client.uploadOffset(path: path, size: size, mtimeNs: mtime)
+        report(path, offset)
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        repeat {
+            try Task.checkCancellation()
+            try handle.seek(toOffset: UInt64(offset))
+            let chunk = try handle.read(upToCount: Self.uploadChunk) ?? Data()
+            if chunk.isEmpty && size > 0 { throw PCError(kind: .server, message: "The file changed while uploading.") }
+            let start = offset
+            offset = try await client.uploadChunk(path: path, data: chunk, offset: start, total: size, mtimeNs: mtime) { [weak self] sent in
+                Task { @MainActor in self?.report(path, start + sent) }
+            }
+            report(path, offset)
+        } while offset < size
+    }
+
+    // MARK: - pausing
+
+    func togglePause(_ rel: String) {
+        if saved.paused.contains(rel) || saved.pausedAll {
+            let others = pending.keys.filter { $0 != rel }
+            update {
+                $0.paused.remove(rel)
+                if $0.pausedAll {
+                    // resuming one file while everything is paused: the rest stay paused
+                    $0.paused.formUnion(others)
+                    $0.pausedAll = false
+                }
+            }
+            if isSyncing { wake() } else { Task { await sync() } }
+        } else {
+            update { $0.paused.insert(rel) }
+            tasks[rel]?.cancel()
+        }
+        touched()
+    }
+
+    func pauseAll() {
+        update { $0.pausedAll = true }
+        for task in tasks.values { task.cancel() }
+        touched()
+    }
+
+    func resumeAll() {
+        update {
+            $0.pausedAll = false
+            $0.paused.removeAll()
+        }
+        touched()
+        if isSyncing { wake() } else { Task { await sync() } }
+    }
+
+    /// Moves this file before the others.
+    func transferNow(_ rel: String) {
+        priority.removeAll { $0 == rel }
+        priority.insert(rel, at: 0)
+        if saved.paused.contains(rel) || saved.pausedAll { togglePause(rel); return }
+        if isSyncing { wake() } else { Task { await sync() } }
+    }
+
+    /// Stops any transfer of these paths before they're changed locally.
+    private func cancelTransfers(_ rels: [String]) {
+        for rel in rels {
+            tasks[rel]?.cancel()
+            pending[rel] = nil
+            batch[rel] = nil
+        }
+    }
+
+    // MARK: - records
+
+    /// Moves badges and conflict links from an old path to a new one, and marks it moved.
+    private func renameRecords(from old: String, to new: String) {
+        update { state in
+            state.activity[old] = nil
+            state.activity[new] = Activity(label: .moved, date: .now)
+            if let original = state.conflicts.removeValue(forKey: old) { state.conflicts[new] = original }
+            for (copy, original) in state.conflicts where original == old { state.conflicts[copy] = new }
+        }
+    }
+
+    private func forget(_ rel: String) {
+        update { state in
+            state.activity[rel] = nil
+            state.conflicts[rel] = nil
+            for (copy, original) in state.conflicts where original == rel { state.conflicts[copy] = nil }
+            state.paused.remove(rel)
+        }
+    }
+
+    private func pruneEmptyParents(of rel: String) {
+        let fm = FileManager.default
+        let root = Self.standard(docs)
+        var parent = url(for: rel).deletingLastPathComponent()
+        while Self.standard(parent) != root && Self.standard(parent).hasPrefix(root) {
+            guard let contents = try? fm.contentsOfDirectory(atPath: parent.path), contents.isEmpty else { break }
+            try? fm.removeItem(at: parent)
+            parent = parent.deletingLastPathComponent()
         }
     }
 
@@ -452,6 +844,7 @@ final class AppModel {
         let dest = url(for: newRel)
         try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
         let files = item.isDirectory ? allFiles(under: item.rel).map(\.rel) : [item.rel]
+        cancelTransfers(files)
         try fm.moveItem(at: item.url, to: dest)
         update { state in
             for old in files {
@@ -517,10 +910,11 @@ final class AppModel {
         return rel
     }
 
-    /// Removes items from the iPhone only (kept 30 days in Replaced). The PC keeps its copies.
+    /// Deletes items here (kept 30 days in Replaced); the next sync deletes them on the PC too.
     func delete(_ items: [FileItem]) {
-        for item in items {
+        for item in items where !item.isRemote {
             let files = item.isDirectory ? allFiles(under: item.rel).map(\.rel) : [item.rel]
+            cancelTransfers(files)
             do {
                 try setAside(item.rel)
                 update { state in
@@ -535,6 +929,7 @@ final class AppModel {
             }
         }
         touched()
+        Task { await sync() }
     }
 
     func resolveConflict(original: String, copy: String, choice: ConflictChoice) {

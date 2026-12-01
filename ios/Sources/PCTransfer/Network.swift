@@ -141,6 +141,8 @@ struct PlanAction: Decodable {
     let size: Int64?
     let mtime: Int64?
     let label: SyncLabel
+    /// for a move: the old folder is gone on the PC, so drop it here once empty
+    let prune: Bool?
 }
 
 struct Plan: Decodable {
@@ -159,7 +161,7 @@ struct PCClient {
     let base: URL
     var token: String?
 
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60 * 60
@@ -184,7 +186,7 @@ struct PCClient {
         return req
     }
 
-    private func check(_ response: URLResponse, _ data: Data?) throws {
+    func check(_ response: URLResponse, _ data: Data?) throws {
         guard let http = response as? HTTPURLResponse else { return }
         if http.statusCode == 401 { throw PCError.notPaired }
         guard (200..<300).contains(http.statusCode) else {
@@ -235,23 +237,39 @@ struct PCClient {
         try await json("/api/sync/plan", body: ["files": files], as: Plan.self, timeout: 120)
     }
 
-    func upload(file: URL, path: String, mtimeNs: Int64) async throws {
-        var req = request("/api/file", method: "PUT", query: path, timeout: 120)
-        req.setValue(String(mtimeNs), forHTTPHeaderField: "X-Mtime-Ns")
-        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await Self.session.upload(for: req, fromFile: file)
-        try check(response, data)
+    /// A request for the file from `offset` on (the rest of a paused download).
+    func downloadRequest(path: String, offset: Int64) -> URLRequest {
+        var req = request("/api/file", query: path, timeout: 60)
+        if offset > 0 { req.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+        return req
     }
 
-    /// Downloads to a temporary file. Returns it and the PC's modification time.
-    func download(path: String) async throws -> (URL, Int64?) {
-        let req = request("/api/file", query: path, timeout: 120)
-        let (tmp, response) = try await Self.session.download(for: req)
-        try check(response, try? Data(contentsOf: tmp, options: .alwaysMapped).prefix(2048))
-        let mtime = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Mtime-Ns").flatMap { Int64($0) }
-        let kept = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.moveItem(at: tmp, to: kept)
-        return (kept, mtime)
+    private struct UploadReply: Decodable { let offset: Int64; let complete: Bool? }
+
+    /// How much of this upload the PC already has.
+    func uploadOffset(path: String, size: Int64, mtimeNs: Int64) async throws -> Int64 {
+        var req = request("/api/upload", query: path, timeout: 30)
+        req.url = URL(string: req.url!.absoluteString + "&size=\(size)&mtime=\(mtimeNs)")
+        let (data, response) = try await Self.session.data(for: req)
+        try check(response, data)
+        return try JSONDecoder().decode(UploadReply.self, from: data).offset
+    }
+
+    /// Sends one chunk; returns how much of the file the PC has afterwards.
+    func uploadChunk(path: String, data chunk: Data, offset: Int64, total: Int64, mtimeNs: Int64,
+                     onSent: @escaping @Sendable (Int64) -> Void) async throws -> Int64 {
+        var req = request("/api/file", method: "PUT", query: path, timeout: 120)
+        req.setValue(String(mtimeNs), forHTTPHeaderField: "X-Mtime-Ns")
+        req.setValue(String(offset), forHTTPHeaderField: "X-Offset")
+        req.setValue(String(total), forHTTPHeaderField: "X-Total-Size")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await Self.session.upload(for: req, from: chunk, delegate: UploadProgress(onSent))
+        if (response as? HTTPURLResponse)?.statusCode == 409,
+           let reply = try? JSONDecoder().decode(UploadReply.self, from: data) {
+            return reply.offset  // the PC had a different amount; carry on from there
+        }
+        try check(response, data)
+        return try JSONDecoder().decode(UploadReply.self, from: data).offset
     }
 
     func done(received: [(String, Int64, Int64)], summary: [String: Int]) async throws {
