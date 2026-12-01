@@ -18,7 +18,17 @@
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Ferry" '"$INSTDIR\Ferry.exe"'
 !macroend
 
+; Uninstalling leaves nothing behind but the synced folder (the user's own files): the firewall
+; rule, the start-up entry and the name notifications show go; ticking "delete the application
+; data" also removes the settings, pairings and log in %APPDATA%\Ferry.
 !macro NSIS_HOOK_POSTUNINSTALL
-  nsExec::Exec 'netsh advfirewall firewall delete rule name="Ferry" program="$INSTDIR\Ferry.exe"'
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Ferry"
+  ${If} $UpdateMode <> 1
+    nsExec::Exec 'netsh advfirewall firewall delete rule name="Ferry" program="$INSTDIR\Ferry.exe"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Ferry"
+    DeleteRegKey HKCU "Software\Classes\AppUserModelId\app.ferry.windows"
+    ${If} $DeleteAppDataCheckboxState = 1
+      SetShellVarContext current
+      RmDir /r "$APPDATA\Ferry"
+    ${EndIf}
+  ${EndIf}
 !macroend
