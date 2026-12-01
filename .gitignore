@@ -5,3 +5,6 @@ __pycache__/
 ferry-devices.json
 wifi-devices.json
 ferry.log
+
+# chosen sync folder
+ferry-config.json

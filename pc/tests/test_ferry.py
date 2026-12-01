@@ -170,6 +170,12 @@ class FolderTests(unittest.TestCase):
         self.assertTrue((self.root / w.PARTIAL_DIR).is_dir())  # from the folder's pre-rename name
         self.assertEqual(folder.state_file("x").parent, self.root / w.STATE_DIR)
 
+    def test_chosen_folder_is_saved(self):
+        config = self.root / "config.json"
+        self.assertIsNone(w.saved_folder(config))
+        w.save_folder(Path(r"D:\Any Name\My Sync"), config)
+        self.assertEqual(w.saved_folder(config), Path(r"D:\Any Name\My Sync"))
+
     def test_purge_removes_only_old_replaced_folders(self):
         now = datetime(2026, 12, 1, 12, 0, 0)
         old = (now - timedelta(days=31)).strftime("%Y%m%d-%H%M%S")

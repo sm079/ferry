@@ -16,10 +16,18 @@ ios/    the iPhone app (SwiftUI), built with xtool
 ## On the PC
 
 ```
-python pc/ferry.py "D:\Ferry" --install   # serve that folder now and at every login
+python pc/ferry.py "D:\Ferry" --install   # sync that folder, now and at every login
 python pc/ferry.py --uninstall           # stop it and remove it from login
-python pc/ferry.py "D:\Ferry"             # or run it in this window
+python pc/ferry.py                       # or run it in this window
+python pc/ferry.py --where               # show which folder is synced
 ```
+
+The synced folder can have any name and be anywhere. The folder you give is
+saved (in `pc/ferry-config.json`) and used from then on; to change it, run
+`--install` again with the new one. The sync's own records live inside the
+folder, so it can also be renamed or moved and pointed to again. If the folder
+is missing when Ferry starts (say, a drive that isn't plugged in), it doesn't
+sync.
 
 Python must be allowed through the Windows firewall for the network the PC is
 on. Bonjour (installed with Apple's software) lets the app find the PC by
@@ -39,8 +47,8 @@ rules as Wi-Fi and shares the record of the last sync with it; only one of the
 two runs at a time.
 
 ```
-python pc/ferry.py "D:\Ferry" --once       # sync once over the cable and exit
-python pc/ferry.py "D:\Ferry" --no-cable   # Wi-Fi only
+python pc/ferry.py --once       # sync once over the cable and exit
+python pc/ferry.py --no-cable   # Wi-Fi only
 ```
 
 ## On the iPhone

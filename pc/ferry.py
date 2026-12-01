@@ -47,10 +47,16 @@ Only paired phones can use the server: the app asks to pair, the PC shows a
 6-digit code in a notification, and the app trades that code for a token.
 
 Usage:
-    python ferry.py FOLDER --install    run now and at every login
+    python ferry.py FOLDER --install    sync FOLDER, now and at every login
     python ferry.py --uninstall         stop it and remove from login
-    python ferry.py FOLDER              run in this window
-    python ferry.py FOLDER --once       sync once over the cable and exit
+    python ferry.py [FOLDER]            run in this window
+    python ferry.py [FOLDER] --once     sync once over the cable and exit
+    python ferry.py --where             show the folder being synced
+
+FOLDER can be any folder, with any name. Giving it saves it as the synced
+folder (in ferry-config.json); without it, the saved one is used. To change
+it, run --install again with the new folder. Its sync records live inside it
+(.ferry), so the folder can also be renamed or moved and pointed to again.
 
 Pairings are kept in ferry-devices.json and activity in ferry.log, both next
 to this script.
@@ -84,6 +90,7 @@ SERVICE_TYPE = "_ferry._tcp"
 DEFAULT_PORT = 8765
 PROTOCOL_VERSION = 1
 DEVICES_FILE = HERE / "ferry-devices.json"
+CONFIG_FILE = HERE / "ferry-config.json"
 OLD_DEVICES_FILE = HERE / "wifi-devices.json"  # before the rename to Ferry
 # the server's own files, kept together in one hidden folder so the root stays clean
 META_DIR = ".ferry"
@@ -1049,11 +1056,24 @@ def pythonw():
     return candidate if candidate.exists() else exe
 
 
+def saved_folder(config_file=CONFIG_FILE):
+    """The folder chosen last time, or None."""
+    folder = _read_json(config_file, {}).get("folder")
+    return Path(folder) if isinstance(folder, str) and folder else None
+
+
+def save_folder(folder: Path, config_file=CONFIG_FILE):
+    config = _read_json(config_file, {})
+    config["folder"] = str(folder)
+    _write_json(config_file, config)
+
+
 def install(folder: Path, keep_root=False, no_cable=False):
     if sys.platform != "win32":
         sys.exit("--install is only supported on Windows.")
     extra = (["--keep-root"] if keep_root else []) + (["--no-cable"] if no_cable else [])
-    args = f'"{HERE / "ferry.py"}" "{folder}"' + "".join(f" {x}" for x in extra)
+    # the login item reads the folder from the saved setting, so changing it needs no new shortcut
+    args = f'"{HERE / "ferry.py"}"' + "".join(f" {x}" for x in extra)
     esc = lambda s: str(s).replace("'", "''")
     result = _powershell(
         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{esc(SHORTCUT)}');"
@@ -1067,9 +1087,9 @@ def install(folder: Path, keep_root=False, no_cable=False):
     print(f"Installed: Ferry starts at every login ({SHORTCUT}).")
     if stop_running():
         print("Replaced the copy that was already running.")
-    cmd = [str(pythonw()), str(HERE / "ferry.py"), str(folder)] + extra
+    cmd = [str(pythonw()), str(HERE / "ferry.py")] + extra
     subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS, close_fds=True)
-    print(f"Server started for {folder}. Log: {LOG_FILE}")
+    print(f"Started, syncing {folder}. Log: {LOG_FILE}")
     print("If Windows asks, allow Python through the firewall on private networks.")
 
 
@@ -1099,7 +1119,9 @@ def sync_once(folder: Path, tidy=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("folder", nargs="?", help="PC folder to keep in sync with the app")
+    parser.add_argument("folder", nargs="?",
+                        help="PC folder to sync, any name or place; saved for next time "
+                             "(default: the saved one)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--keep-root", action="store_true",
                         help="leave loose files in the folder's root instead of sorting them into folders")
@@ -1109,13 +1131,27 @@ def main():
     group.add_argument("--install", action="store_true", help="run now and at every login")
     group.add_argument("--uninstall", action="store_true", help="stop and remove from login")
     group.add_argument("--once", action="store_true", help="sync once over the cable and exit")
+    group.add_argument("--where", action="store_true", help="show the folder being synced")
     args = parser.parse_args()
 
     if args.uninstall:
         return uninstall()
-    if not args.folder:
-        parser.error("give the folder to sync, e.g. python ferry.py \"D:\\Ferry\"")
-    folder = Path(args.folder).resolve()
+    if args.folder:
+        folder = Path(args.folder).resolve()
+        if folder.exists() and not folder.is_dir():
+            parser.error(f"{folder} is a file, not a folder")
+        folder.mkdir(parents=True, exist_ok=True)
+        if folder != saved_folder():
+            save_folder(folder)
+            print(f"Ferry now syncs {folder}")
+    else:
+        folder = saved_folder()
+        if args.where:
+            return print(folder or "No folder chosen yet.")
+        if not folder:
+            parser.error('choose the folder to sync first, e.g. python ferry.py "D:\\Ferry"')
+    if args.where:
+        return print(folder)
     if args.install:
         return install(folder, args.keep_root, args.no_cable)
 
@@ -1124,6 +1160,11 @@ def main():
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s %(message)s")
+    if not folder.is_dir():
+        # e.g. a drive that isn't plugged in: don't sync an empty stand-in
+        log.error("the synced folder %s isn't there; not syncing", folder)
+        notify("Ferry isn't syncing", f"Its folder {folder} isn't there.")
+        return
     if args.once:
         return sync_once(folder, tidy=not args.keep_root)
     if not acquire_single_instance():
