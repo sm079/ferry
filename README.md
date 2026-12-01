@@ -3,12 +3,48 @@
 Move files between a Windows PC and an iPhone over a USB cable. Nothing to
 install on the phone, no accounts, and no internet. Python standard library only.
 
-Two ways to use it:
+Three ways to use it:
 
+- **Wi-Fi sync with the iPhone app** (`wifi_sync.py` + `ios/`): the PC Transfer
+  app syncs a folder with the PC over your home Wi-Fi. See below.
 - **Automatic cable sync** (`autostart.py`): plug in the phone and a folder
   syncs both ways. See below.
 - **Browser transfer** (`transfer.py`): a page you open in Safari, over the
   iPhone's USB Personal Hotspot (needs mobile data on to enable) or Wi-Fi.
+
+## Sync over Wi-Fi with the PC Transfer app
+
+The iPhone app in `ios/` keeps its own **PC Transfer** folder (also shown in
+the Files app under **On My iPhone › PC Transfer**) in sync with the PC's
+`share/` folder whenever both are on the same Wi-Fi.
+
+On the PC, the background watcher serves the folder automatically:
+
+```
+python autostart.py --install    # cable + Wi-Fi, now and at every login
+python wifi_sync.py              # or just the Wi-Fi server, in this window
+```
+
+The Wi-Fi network must be set to **Private** in Windows, and Python allowed
+through the firewall on private networks. Bonjour (installed with Apple's
+software) lets the app find the PC by itself; otherwise type the PC's address
+into the app's Settings.
+
+On the iPhone, open the app. The first time, it asks to pair: the PC shows a
+6-digit code in a notification, which you type into the app.
+
+- **Sync rules:** new files are copied across; a file changed on one side
+  replaces the other; a file changed on both sides is kept twice, with the
+  iPhone's copy renamed `name (iPhone).ext` until you choose one in the app.
+  Replaced files are kept for 30 days (`share/.replaced/` on the PC). Deleting
+  a file on one side never deletes it on the other.
+- **When it syncs:** when you open the app, pull down on the list or tap
+  **Sync now**, and now and then in the background. For a sync whenever you
+  get home, make a Shortcuts automation (Wi-Fi › your network) that opens
+  `pctransfer://sync`.
+- **Building the app:** `ios/build.sh` builds an unsigned `.ipa` with
+  [xtool](https://github.com/xtool-org/xtool); install it with SideStore.
+- Traffic is plain HTTP on the local network, so use it on networks you trust.
 
 ## Sync automatically over the cable (no hotspot needed)
 
