@@ -65,8 +65,9 @@ Files app under **On My iPhone › Ferry**.
   twice, with the iPhone's copy renamed `name (iPhone).ext` until you choose
   one in the app. If one side was edited and the other deleted, the edit wins.
 - **Nothing is lost by accident:** deleted and replaced files are kept for 30
-  days in the hidden `.ferry` folder, which holds all the sync's own files. A
-  side that is suddenly completely empty passes on no deletions.
+  days in the hidden `.ferry` folder, which holds all the sync's own files. If
+  the iPhone's folder is suddenly completely empty (say, Ferry can't read it),
+  its deletions aren't passed on.
 - **Tidy root:** files never sit loose in the folder's root. Anything that lands
   there, on either side, is moved into **Photos & Videos**, **Documents**,
   **Apps** or **Other** (`ferry.py --keep-root` turns this off).

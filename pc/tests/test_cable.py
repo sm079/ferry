@@ -136,9 +136,8 @@ class CableSyncTest(unittest.TestCase):
 
     def test_deletes_are_repeated_and_kept_aside(self):
         self.pc_put("Documents/a.txt", b"x", T0)
-        self.pc_put("Other/keep.bin", b"keep", T0)  # a side left with no files passes on no deletions
         self.sync()
-        (self.root / "Documents/a.txt").unlink()
+        (self.root / "Documents/a.txt").unlink()  # the PC's last file: its deletion still goes across
         summary = self.sync()
         self.assertIsNone(self.afc.get("Documents/a.txt"))
         self.assertEqual(summary["deleted"], 1)

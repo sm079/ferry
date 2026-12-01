@@ -73,10 +73,14 @@ class PlanTests(unittest.TestCase):
         actions, _ = w.make_plan({"b": (2, S)}, {"a": (1, S), "b": (2, S)}, s)
         self.assertEqual(actions, [{"op": "delete", "path": "a", "label": "deleted"}])
 
-    def test_an_empty_side_deletes_nothing(self):
+    def test_an_empty_phone_deletes_nothing(self):
         s = {"a": (1, S), "b": (2, S)}
         self.assertEqual(w.make_plan({"a": (1, S), "b": (2, S)}, {}, s)[0], [])
-        self.assertEqual(w.make_plan({}, {"a": (1, S), "b": (2, S)}, s)[0], [])
+
+    def test_emptying_the_pc_folder_is_passed_on(self):
+        s = {"a": (1, S), "b": (2, S)}
+        actions = w.make_plan({}, {"a": (1, S), "b": (2, S)}, s)[0]
+        self.assertEqual(sorted((a["op"], a["path"]) for a in actions), [("delete", "a"), ("delete", "b")])
 
     def test_deleted_on_one_side_but_changed_on_other_is_copied_again(self):
         s = {"a": (1, S)}

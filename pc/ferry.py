@@ -25,8 +25,10 @@ at the last sync:
   * on one side only, synced before, changed   -> copied again (edits beat deletes)
 
 Deleted and replaced files aren't lost: they go to a hidden folder on that side
-for 30 days. If one side is completely empty, its deletions aren't passed on,
-so a missing or wiped folder can't empty the other side.
+for 30 days. If the phone's folder is completely empty, its deletions aren't
+passed on, so a folder the app can't read can't empty the PC. (Emptying the PC
+folder is passed on: its record of the last sync lives inside it, so a missing
+or new folder has none.)
 
 Moves and renames are repeated on the other side: a synced file that vanished
 from one place while a file of the same size and modification time appeared
@@ -190,8 +192,10 @@ def make_plan(pc, phone, state):
     """
     actions, new_state = [], dict(state)
     taken = set(pc) | set(phone)
-    # a side with no files at all is more likely missing than emptied on purpose
-    pc_can_delete, phone_can_delete = bool(pc) or not state, bool(phone) or not state
+    # A phone folder with no files at all is more likely unreadable or swapped than emptied on
+    # purpose, so its deletions aren't passed on. The PC's are: the record of the last sync lives
+    # inside the PC folder, so an empty stand-in for it has no record and can't delete anything.
+    pc_can_delete, phone_can_delete = True, bool(phone) or not state
     for rel in sorted(set(pc) | set(phone) | set(state)):
         l, r, s = pc.get(rel), phone.get(rel), state.get(rel)
         if l and r:
