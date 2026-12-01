@@ -79,6 +79,36 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(w.make_plan({}, {}, {"a": (1, S)})[1], {})
 
 
+class MoveTests(unittest.TestCase):
+    def test_move_on_pc_is_repeated_on_phone(self):
+        f = (3, 5 * S)
+        on_pc, on_phone = w.detect_moves({"new/a.txt": f}, {"a.txt": f}, {"a.txt": f})
+        self.assertEqual((on_pc, on_phone), ([("a.txt", "new/a.txt")], []))
+
+    def test_rename_on_phone_is_repeated_on_pc(self):
+        f = (3, 5 * S)
+        on_pc, on_phone = w.detect_moves({"a.txt": f}, {"b.txt": f}, {"a.txt": f})
+        self.assertEqual((on_pc, on_phone), ([], [("a.txt", "b.txt")]))
+
+    def test_different_file_is_not_a_move(self):
+        on_pc, on_phone = w.detect_moves({"b.txt": (4, 5 * S)}, {"a.txt": (3, 5 * S)},
+                                         {"a.txt": (3, 5 * S)})
+        self.assertEqual((on_pc, on_phone), ([], []))
+
+    def test_changed_file_is_not_a_move(self):
+        # gone from the PC, but the phone edited its copy meanwhile: not a plain move
+        f = (3, 5 * S)
+        on_pc, _ = w.detect_moves({"new/a.txt": f}, {"a.txt": (9, 9 * S)}, {"a.txt": f})
+        self.assertEqual(on_pc, [])
+
+    def test_ambiguous_moves_prefer_same_name_or_give_up(self):
+        f = (3, 5 * S)
+        on_pc, _ = w.detect_moves({"x/a.txt": f, "x/b.txt": f}, {"a.txt": f}, {"a.txt": f})
+        self.assertEqual(on_pc, [("a.txt", "x/a.txt")])
+        on_pc, _ = w.detect_moves({"x/c.txt": f, "x/d.txt": f}, {"a.txt": f}, {"a.txt": f})
+        self.assertEqual(on_pc, [])
+
+
 class PathTests(unittest.TestCase):
     def test_accepts_normal_paths(self):
         for rel in ["a.txt", "dir/sub/a b (1).jpg", "ünïcode.pdf"]:
@@ -306,6 +336,39 @@ class ServerTests(unittest.TestCase):
         os.utime(part, (old, old))
         self.server.folder.purge_replaced()
         self.assertFalse(part.exists())
+
+    def synced_pair(self, rel, data=b"hello", mtime=5 * S):
+        """A file that exists on both sides and was synced."""
+        f = self.root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(data)
+        os.utime(f, ns=(mtime, mtime))
+        self.call("POST", "/api/sync/plan", {"files": {rel: [len(data), mtime]}})
+        return [len(data), mtime]
+
+    def test_folder_moved_on_pc_becomes_a_rename_on_phone(self):
+        self.pair()
+        meta = self.synced_pair("old/a.txt")
+        (self.root / "new").mkdir()
+        os.replace(self.root / "old" / "a.txt", self.root / "new" / "a.txt")
+        (self.root / "old").rmdir()
+        _, plan = self.call("POST", "/api/sync/plan", {"files": {"old/a.txt": meta}})
+        self.assertEqual(plan["actions"], [{"op": "rename", "path": "old/a.txt", "to": "new/a.txt",
+                                            "label": "moved", "prune": True}])
+        # once the phone has renamed it, nothing is left to do
+        _, plan = self.call("POST", "/api/sync/plan", {"files": {"new/a.txt": meta}})
+        self.assertEqual(plan["actions"], [])
+
+    def test_move_on_phone_is_done_on_pc(self):
+        self.pair()
+        meta = self.synced_pair("inbox/a.txt")
+        _, plan = self.call("POST", "/api/sync/plan", {"files": {"done/b.txt": meta}})
+        self.assertEqual(plan["actions"], [{"op": "moved_on_pc", "path": "inbox/a.txt",
+                                            "to": "done/b.txt", "label": "moved"}])
+        self.assertEqual((self.root / "done" / "b.txt").read_bytes(), b"hello")
+        self.assertFalse((self.root / "inbox").exists())  # left empty, so removed
+        _, plan = self.call("POST", "/api/sync/plan", {"files": {"done/b.txt": meta}})
+        self.assertEqual(plan["actions"], [])
 
     def test_unsafe_paths_are_refused(self):
         self.pair()

@@ -16,6 +16,10 @@ at the last sync:
                                                   left alone (never deleted)
   * on one side only, synced before, changed   -> copied again
 
+Moves and renames are repeated on the other side: a synced file that vanished
+from one place while a file of the same size and modification time appeared
+elsewhere on the same side is treated as moved, not deleted and re-added.
+
 A file that gets replaced on the PC is moved to the hidden ".replaced" folder
 first and kept for 30 days.
 
@@ -176,6 +180,39 @@ def make_plan(pc, phone, state):
     return actions, new_state
 
 
+def _match_moves(gone, new, before, after):
+    """Pair vanished paths with new ones of the same size and mtime.
+
+    gone/new: iterables of paths; before[old] and after[new] give (size, mtime).
+    A vanished file only matches when exactly one new file fits (or, among
+    several, exactly one with the same file name), and each new file is used once.
+    """
+    new = sorted(new)
+    used, moves = set(), []
+    for old in sorted(gone):
+        fits = [n for n in new if n not in used and same(before[old], after[n])]
+        if len(fits) > 1:
+            fits = [n for n in fits if PurePosixPath(n).name == PurePosixPath(old).name]
+        if len(fits) == 1:
+            used.add(fits[0])
+            moves.append((old, fits[0]))
+    return moves
+
+
+def detect_moves(pc, phone, state):
+    """Find files moved or renamed on one side since the last sync.
+
+    Returns (moved_on_pc, moved_on_phone), each a list of (old, new) paths that
+    the other side should repeat.
+    """
+    pc_gone = [p for p, s in state.items() if p not in pc and same(phone.get(p), s)]
+    pc_new = [p for p in pc if p not in state and p not in phone]
+    phone_gone = [p for p, s in state.items() if p not in phone and same(pc.get(p), s)]
+    phone_new = [p for p in phone if p not in state and p not in pc]
+    return (_match_moves(pc_gone, pc_new, state, pc),
+            _match_moves(phone_gone, phone_new, state, phone))
+
+
 # --------------------------------------------------------------------------- storage
 
 def _read_json(path: Path, default):
@@ -266,6 +303,22 @@ class Folder:
         if dest.exists():
             dest = dest.with_name(f"{dest.stem}-{secrets.token_hex(3)}{dest.suffix}")
         os.replace(src, dest)
+
+    def move(self, src_rel, dst_rel):
+        """Move a file within the folder; drop folders it leaves empty. Returns True if moved."""
+        src, dst = self.path(src_rel), self.path(dst_rel)
+        if not src.is_file() or dst.exists():
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, dst)
+        parent = src.parent
+        while parent != self.root:
+            try:
+                parent.rmdir()  # only succeeds when empty
+            except OSError:
+                break
+            parent = parent.parent
+        return True
 
     def partial_path(self, device_id, rel, size, mtime):
         """Where the chunks of one upload (this file, this version, this phone) collect."""
@@ -483,11 +536,27 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, IndexError):
                 skipped.append(rel)
         folder = self.server.folder
+        moves = []
         with folder.lock:
             folder.purge_replaced()
-            actions, new_state = make_plan(scan(folder.root), phone, folder.load_state(device_id))
+            pc, state = scan(folder.root), folder.load_state(device_id)
+            moved_on_pc, moved_on_phone = detect_moves(pc, phone, state)
+            # repeat the phone's moves here
+            for old, new in moved_on_phone:
+                if folder.move(old, new):
+                    state[new] = state.pop(old)
+                    pc[new] = pc.pop(old)
+                    moves.append({"op": "moved_on_pc", "path": old, "to": new, "label": "moved"})
+                    log.info("moved %s -> %s (as on the phone)", old, new)
+            # and ask the phone to repeat the PC's
+            for old, new in moved_on_pc:
+                state[new] = state.pop(old)
+                phone[new] = phone.pop(old)
+                prune = not folder.path(old).parent.exists()
+                moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": prune})
+            actions, new_state = make_plan(pc, phone, state)
             folder.save_state(device_id, new_state)
-        self._send_json({"actions": actions, "skipped": skipped})
+        self._send_json({"actions": moves + actions, "skipped": skipped})
 
     def get_file(self):
         self._auth()
@@ -603,11 +672,8 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(HTTPStatus.BAD_REQUEST, str(exc))
         folder = self.server.folder
         with folder.lock:
-            src, dst = folder.path(src_rel), folder.path(dst_rel)
-            moved = src.is_file() and not dst.exists()
+            moved = folder.move(src_rel, dst_rel)
             if moved:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src, dst)
                 state = folder.load_state(device_id)
                 if src_rel in state:
                     state[dst_rel] = state.pop(src_rel)
