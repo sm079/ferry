@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferry</title>
+<link rel="stylesheet" href="common.css">
+<style>
+  body { overflow: hidden; border: 1px solid var(--stroke-strong); border-radius: 8px; }
+  #app { display: flex; flex-direction: column; max-height: 640px; }
+  .head { display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px; }
+  .head .name { font-weight: 600; font-size: 14px; }
+  .head .folder { color: var(--sub); font-size: 12px; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .head .folder span { border-bottom: 1px dotted var(--faint); cursor: pointer; }
+  .iconbtn { margin-left: auto; width: 30px; height: 30px; border-radius: 5px; border: none; background: none;
+             display: grid; place-items: center; color: var(--sub); }
+  .iconbtn:hover { background: var(--hover); }
+
+  .routes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 14px; }
+  .route { background: var(--card); border: 1px solid var(--stroke); border-radius: 6px; padding: 9px 10px; min-width: 0; }
+  .route .top { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .route .sub { color: var(--sub); font-size: 12px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .card { margin: 10px 14px 0; background: var(--card); border: 1px solid var(--stroke); border-radius: 6px; padding: 11px 12px; }
+  .card .title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .card .meta { color: var(--sub); font-size: 12px; margin-top: 3px; }
+  .bar { height: 4px; border-radius: 2px; background: var(--track); margin: 10px 0 6px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .4s; }
+  .file { display: flex; justify-content: space-between; color: var(--sub); font-size: 12px; gap: 8px; }
+  .file span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tick { color: var(--green); font-weight: 700; }
+  .card .btns { display: flex; gap: 8px; margin-top: 10px; }
+
+  .section { display: flex; justify-content: space-between; align-items: baseline; padding: 14px 16px 6px;
+             font-size: 12px; font-weight: 600; color: var(--sub); }
+  .section .link { font-weight: 400; }
+  .history { padding: 0 8px 6px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+  .h { display: flex; gap: 10px; padding: 7px 8px; border-radius: 5px; }
+  .h:hover { background: var(--hover); }
+  .h .ico { width: 26px; height: 26px; border-radius: 6px; flex: none; display: grid; place-items: center;
+            background: var(--accent-soft); color: var(--accent-text); }
+  .h .ico.warn { background: rgba(217, 119, 6, .14); color: var(--orange); font-weight: 700; }
+  .h .body { min-width: 0; flex: 1; }
+  .h .t { font-weight: 600; }
+  .h .d { color: var(--sub); font-size: 12px; margin-top: 1px; }
+  .h .when { color: var(--faint); font-size: 12px; white-space: nowrap; }
+  .h .files { color: var(--sub); font-size: 12px; margin-top: 4px; line-height: 1.5; word-break: break-all; }
+  .empty { color: var(--faint); font-size: 12px; padding: 4px 8px 8px; }
+  .foot { display: flex; gap: 8px; padding: 10px 14px 12px; border-top: 1px solid var(--stroke); background: var(--bg); }
+  .foot .btn { flex: 1; }
+
+  .pair { margin: 4px 14px 14px; background: var(--card); border: 1px solid var(--stroke); border-radius: 6px; padding: 16px; text-align: center; }
+  .pair .q { font-weight: 600; font-size: 14px; }
+  .pair .s { color: var(--sub); font-size: 12px; margin-top: 4px; }
+  .code { font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif; font-size: 38px; font-weight: 600;
+          letter-spacing: 8px; margin: 14px 0 6px; -webkit-user-select: text; user-select: text; }
+  .expires { color: var(--faint); font-size: 12px; }
+  .setup { margin: 4px 14px 14px; text-align: center; padding: 18px 16px; background: var(--card);
+           border: 1px solid var(--stroke); border-radius: 6px; }
+  .setup .q { font-weight: 600; font-size: 14px; margin-bottom: 4px; }
+  .setup .s { color: var(--sub); font-size: 12px; margin-bottom: 14px; line-height: 1.4; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="format.js"></script>
+<script src="panel.js"></script>
+</body>
+</html>

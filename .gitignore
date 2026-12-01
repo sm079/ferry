@@ -1,3 +1,12 @@
-share/
 __pycache__/
 *.part
+
+# Ferry server runtime files (pairing tokens, log)
+ferry-devices.json
+wifi-devices.json
+ferry.log
+
+# chosen sync folder
+ferry-config.json
+# written while the server runs (its port, for the tray app)
+ferry-run.json
