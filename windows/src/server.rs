@@ -35,7 +35,6 @@ pub struct Shared {
     pub devices: Arc<Devices>,
     pub pairing: Arc<Pairing>,
     pub hub: Arc<Hub>,
-    pub tidy: bool,
     pub pc_name: String,
 }
 
@@ -294,7 +293,7 @@ impl Ctx<'_> {
             }
         }
         self.claim()?;
-        let actions = plan_sync(&self.shared.folder, &self.key(&device_id), &mut phone, self.shared.tidy);
+        let actions = plan_sync(&self.shared.folder, &self.key(&device_id), &mut phone);
         self.shared.hub.wifi_planned(&device_id, &name, &actions, &phone);
         ok(json!({"actions": actions, "skipped": skipped}))
     }
@@ -467,7 +466,6 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
     use std::sync::Mutex;
 
     const S: i64 = 1_000_000_000;
@@ -487,7 +485,7 @@ mod tests {
         }
     }
 
-    fn rig(tidy: bool) -> Rig {
+    fn rig() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("share");
         let shown = Arc::new(Mutex::new(Vec::new()));
@@ -504,7 +502,6 @@ mod tests {
             devices: Arc::new(Devices::open(&tmp.path().join("devices.json"))),
             pairing: Arc::new(Pairing::default()),
             hub,
-            tidy,
             pc_name: "Test PC".into(),
         });
         let server = WifiServer::start(shared.clone(), 0).unwrap();
@@ -565,7 +562,7 @@ mod tests {
 
     #[test]
     fn info_is_open_and_requests_need_pairing() {
-        let mut r = rig(false);
+        let mut r = rig();
         let info: Value = ureq::get(&r.url("/api/info")).call().unwrap().into_json().unwrap();
         assert_eq!((info["paired"].as_bool(), info["version"].as_i64()), (Some(false), Some(1)));
         assert_eq!(r.post("/api/sync/plan", json!({"files": {}})).unwrap_err().0, 401);
@@ -576,7 +573,7 @@ mod tests {
 
     #[test]
     fn pairing_code_is_shown_and_wrong_codes_lock_out() {
-        let r = rig(false);
+        let r = rig();
         r.post("/api/pair/request", json!({"name": "Test Phone"})).unwrap();
         let code = r.shared.pairing.current().unwrap();
         assert!(r.shown.lock().unwrap()[0].1.contains(&code)); // pairing codes always show
@@ -588,7 +585,7 @@ mod tests {
 
     #[test]
     fn full_sync_round_trip() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         let pc_file = r.write("from-pc.txt", b"hello phone");
         let pc_mtime = util::mtime_ns(&pc_file).unwrap();
@@ -628,7 +625,7 @@ mod tests {
 
     #[test]
     fn conflicts_keep_both() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.write("a.txt", b"pc version");
         let plan = r.post("/api/sync/plan", json!({"files": {"a.txt": [3, 5 * S]}})).unwrap();
@@ -640,7 +637,7 @@ mod tests {
 
     #[test]
     fn uploads_resume_in_chunks() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         let data = b"0123456789";
         let have = || -> i64 {
@@ -662,7 +659,7 @@ mod tests {
 
     #[test]
     fn downloads_resume_from_an_offset() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.write("d.txt", b"abcdef");
         let resp = r.req("GET", "/api/file?path=d.txt").set("Range", "bytes=2-").call().unwrap();
@@ -677,7 +674,7 @@ mod tests {
 
     #[test]
     fn rename_and_delete_from_the_app() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.write("Docs/a.txt", b"x");
         assert_eq!(r.post("/api/rename", json!({"from": "Docs/a.txt", "to": "Docs/b.txt"})).unwrap()["moved"], json!(true));
@@ -689,7 +686,7 @@ mod tests {
 
     #[test]
     fn paths_with_spaces_and_unicode_arrive_intact() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.write("Photos & Videos/ünï cödé.txt", b"u");
         let path = "/api/file?path=Photos%20%26%20Videos/%C3%BCn%C3%AF%20c%C3%B6d%C3%A9.txt";
@@ -698,7 +695,7 @@ mod tests {
 
     #[test]
     fn paused_or_cable_busy_refuses_wifi() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.shared.hub.change(Some(true), None, None).unwrap();
         let (code, body) = r.post("/api/sync/plan", json!({"files": {}})).unwrap_err();
@@ -718,7 +715,7 @@ mod tests {
 
     #[test]
     fn state_follows_the_phone_folder_id() {
-        let mut r = rig(false);
+        let mut r = rig();
         r.pair();
         r.write("a.txt", b"x");
         r.post("/api/sync/plan", json!({"files": {}, "folder_id": "FOLDER-1234"})).unwrap();
@@ -728,13 +725,12 @@ mod tests {
     }
 
     #[test]
-    fn loose_files_are_sorted_on_both_sides() {
-        let mut r = rig(true);
+    fn loose_files_stay_in_the_root() {
+        let mut r = rig();
         r.pair();
         r.write("pc.pdf", b"x");
         let plan = r.post("/api/sync/plan", json!({"files": {"IMG_1.HEIC": [5, S]}})).unwrap();
-        assert!(Path::new(&r.root.join("Documents\\pc.pdf")).exists());
-        let actions = plan["actions"].as_array().unwrap();
-        assert_eq!(actions[0], json!({"op": "rename", "path": "IMG_1.HEIC", "to": "Photos & Videos/IMG_1.HEIC", "label": "moved", "prune": false}));
+        assert!(r.root.join("pc.pdf").exists());
+        assert_eq!(ops(&plan["actions"]), vec![("upload".into(), "IMG_1.HEIC".into()), ("download".into(), "pc.pdf".into())]);
     }
 }

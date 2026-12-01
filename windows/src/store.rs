@@ -214,37 +214,17 @@ impl Folder {
 
 /// Plans a sync of the PC folder with the phone's files and does the PC's part at once.
 ///
-/// `phone`: {rel: (size, mtime)}; `key`: whose record to use (the phone folder's id). Tidies the
-/// root, repeats the phone's moves and deletions here and saves the new record. Returns the
-/// actions left for the phone, in order: rename (path, to, prune), delete, upload, download, plus
-/// moved_on_pc / deleted_on_pc, which only report what the PC did. `phone` ends up as the phone's
-/// files after its renames.
-pub fn plan_sync(folder: &Folder, key: &str, phone: &mut Files, tidy: bool) -> Vec<Action> {
+/// `phone`: {rel: (size, mtime)}; `key`: whose record to use (the phone folder's id). Repeats
+/// the phone's moves and deletions here and saves the new record. Files stay wherever the user
+/// put them. Returns the actions left for the phone, in order: rename (path, to, prune), delete,
+/// upload, download, plus moved_on_pc / deleted_on_pc, which only report what the PC did.
+/// `phone` ends up as the phone's files after its renames.
+pub fn plan_sync(folder: &Folder, key: &str, phone: &mut Files) -> Vec<Action> {
     let _guard = folder.lock();
     folder.purge_replaced(chrono::Local::now().naive_local());
     let mut pc = scan(&folder.root);
     let mut state = folder.load_state(key);
     let mut moves = Vec::new();
-    if tidy {
-        // keep the root free of loose files, on both sides
-        for (old, new) in rules::tidy_moves(&pc, phone) {
-            if let Some(v) = pc.get(&old).copied() {
-                if !folder.move_file(&old, &new) {
-                    continue;
-                }
-                pc.remove(&old);
-                pc.insert(new.clone(), v);
-                log::info!("tidied {old} -> {new}");
-            }
-            if let Some(v) = phone.remove(&old) {
-                phone.insert(new.clone(), v);
-                moves.push(Action { prune: Some(false), ..Action::moving("rename", &old, &new, "moved") });
-            }
-            if let Some(v) = state.remove(&old) {
-                state.insert(new, v);
-            }
-        }
-    }
     let (moved_on_pc, moved_on_phone) = rules::detect_moves(&pc, phone, &state);
     // repeat the phone's moves here
     for (old, new) in moved_on_phone {
@@ -345,23 +325,27 @@ mod tests {
     }
 
     #[test]
-    fn plan_sync_tidies_moves_and_deletes_on_the_pc() {
+    fn plan_sync_leaves_files_where_they_are_and_deletes_on_the_pc() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let folder = Folder::new(root).unwrap();
+        fs::create_dir_all(root.join("Docs")).unwrap();
         fs::write(root.join("loose.pdf"), "pdf").unwrap();
+        fs::write(root.join("Docs/a.txt"), "a").unwrap();
         let mut phone = Files::new();
-        let actions = plan_sync(&folder, "k", &mut phone, true);
-        assert!(root.join("Documents/loose.pdf").exists());
-        assert_eq!(actions.len(), 1);
-        assert_eq!((actions[0].op.as_str(), actions[0].path.as_str()), ("download", "Documents/loose.pdf"));
-        // the phone got it; now it deletes it and keeps another file
-        let pdf = (3, util::mtime_ns(&root.join("Documents/loose.pdf")).unwrap());
-        folder.update_state("k", &[("Documents/loose.pdf".into(), Some(pdf))]);
-        let mut phone: Files = [("Other/x.bin".to_string(), (1, 1))].into_iter().collect();
-        let actions = plan_sync(&folder, "k", &mut phone, true);
-        assert!(actions.iter().any(|a| a.op == "deleted_on_pc" && a.path == "Documents/loose.pdf"));
-        assert!(!root.join("Documents").exists());
+        let actions = plan_sync(&folder, "k", &mut phone);
+        assert!(root.join("loose.pdf").exists()); // a file in the root stays in the root
+        let mut paths: Vec<&str> = actions.iter().map(|a| a.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["Docs/a.txt", "loose.pdf"]);
+        // the phone got them; now it deletes one and keeps the other
+        let a = (1, util::mtime_ns(&root.join("Docs/a.txt")).unwrap());
+        folder.update_state("k", &[("Docs/a.txt".into(), Some(a))]);
+        let mut phone: Files = [("loose.pdf".to_string(), (3, util::mtime_ns(&root.join("loose.pdf")).unwrap()))].into_iter().collect();
+        folder.update_state("k", &[("loose.pdf".into(), phone.get("loose.pdf").copied())]);
+        let actions = plan_sync(&folder, "k", &mut phone);
+        assert!(actions.iter().any(|a| a.op == "deleted_on_pc" && a.path == "Docs/a.txt"));
+        assert!(!root.join("Docs").exists());
         assert!(fs::read_dir(root.join(".ferry/replaced")).unwrap().count() == 1);
     }
 }

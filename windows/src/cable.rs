@@ -166,12 +166,12 @@ fn new_uuid() -> String {
 
 /// One sync of the PC folder with the phone folder; returns its counts. A lost connection ends
 /// it; a file that fails on its own is counted and skipped. Progress and history go to the hub.
-pub fn run_sync(folder: &Folder, phone: &mut PhoneFolder, hub: &Hub, name: &str, tidy: bool) -> usb::Result<Summary> {
+pub fn run_sync(folder: &Folder, phone: &mut PhoneFolder, hub: &Hub, name: &str) -> usb::Result<Summary> {
     let key = phone.folder_id()?;
     hub.name_phone(&key, name);
     phone.purge_replaced(chrono::Local::now().naive_local())?;
     let mut files = phone.scan()?;
-    let actions = plan_sync(folder, &key, &mut files, tidy);
+    let actions = plan_sync(folder, &key, &mut files);
     let mut transfers = BTreeMap::new();
     for a in &actions {
         match a.op.as_str() {
@@ -288,14 +288,14 @@ pub fn open_phone(device_id: u64, udid: &str) -> usb::Result<(PhoneFolder, Strin
 }
 
 /// Syncs with the plugged-in iPhone unless syncing is paused, the cable is off or Wi-Fi is syncing.
-pub fn sync_device(folder: &Folder, hub: &Hub, device_id: u64, udid: &str, tidy: bool) -> usb::Result<Option<(String, Summary)>> {
+pub fn sync_device(folder: &Folder, hub: &Hub, device_id: u64, udid: &str) -> usb::Result<Option<(String, Summary)>> {
     if hub.paused() || !hub.cable_enabled() || !folder.claim("cable", CLAIM_SECONDS) {
         return Ok(None);
     }
     let result = (|| {
         let (mut phone, name) = open_phone(device_id, udid)?;
         hub.set_cable("syncing", Some(&name), None);
-        let summary = run_sync(folder, &mut phone, hub, &name, tidy);
+        let summary = run_sync(folder, &mut phone, hub, &name);
         hub.set_cable("plugged", Some(&name), None);
         summary.map(|s| Some((name, s)))
     })();
@@ -308,7 +308,7 @@ fn changed(summary: &Summary) -> bool {
 }
 
 /// Syncs whenever an iPhone is plugged in, and every few seconds while it stays plugged in.
-pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, tidy: bool, stop: Arc<AtomicBool>) {
+pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, stop: Arc<AtomicBool>) {
     let mut connected: Option<String> = None;
     let mut name: Option<String> = None;
     let mut last_sync = Instant::now() - RESYNC;
@@ -352,7 +352,7 @@ pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, tidy: bool, stop: Arc<AtomicBoo
             hub.set_cable("plugged", name.as_deref(), None);
         }
         if first || last_sync.elapsed() >= RESYNC {
-            match sync_device(&folder, &hub, device_id, &udid, tidy) {
+            match sync_device(&folder, &hub, device_id, &udid) {
                 Ok(Some((phone, summary))) => {
                     last_sync = Instant::now();
                     if first {
@@ -570,7 +570,7 @@ pub mod tests {
         }
 
         fn sync(&mut self) -> Summary {
-            run_sync(&self.folder, &mut self.phone, &self.hub, "Test iPhone", true).unwrap()
+            run_sync(&self.folder, &mut self.phone, &self.hub, "Test iPhone").unwrap()
         }
     }
 
@@ -657,13 +657,12 @@ pub mod tests {
     }
 
     #[test]
-    fn loose_files_are_tidied_on_the_phone() {
+    fn loose_files_stay_in_the_root() {
         let mut r = rig();
         r.afc.put("photo.jpg", b"img", T0);
         r.sync();
-        assert!(r.afc.get("photo.jpg").is_none());
-        assert_eq!(r.afc.get("Photos & Videos/photo.jpg").unwrap(), b"img");
-        assert!(r.root.join("Photos & Videos\\photo.jpg").exists());
+        assert_eq!(r.afc.get("photo.jpg").unwrap(), b"img");
+        assert!(r.root.join("photo.jpg").exists());
     }
 
     #[test]
@@ -694,11 +693,11 @@ pub mod tests {
     fn no_sync_while_paused_off_or_wifi_busy() {
         let r = rig();
         r.hub.change(Some(true), None, None).unwrap();
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid", true).unwrap().is_none());
+        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
         r.hub.change(Some(false), None, Some(false)).unwrap();
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid", true).unwrap().is_none());
+        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
         r.hub.change(None, None, Some(true)).unwrap();
         assert!(r.folder.claim("wifi", 60));
-        assert!(sync_device(&r.folder, &r.hub, 1, "udid", true).unwrap().is_none());
+        assert!(sync_device(&r.folder, &r.hub, 1, "udid").unwrap().is_none());
     }
 }

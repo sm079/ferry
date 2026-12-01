@@ -102,7 +102,6 @@ impl Engine {
             devices: self.devices.clone(),
             pairing: self.pairing.clone(),
             hub: self.hub.clone(),
-            tidy: true,
             pc_name: self.pc_name.clone(),
         });
         let server = match WifiServer::start(shared, DEFAULT_PORT) {
@@ -115,7 +114,7 @@ impl Engine {
         let announcer = Announcer::start(&self.pc_name, server.port, PROTOCOL_VERSION);
         let stop = Arc::new(AtomicBool::new(false));
         let (hub, flag) = (self.hub.clone(), stop.clone());
-        thread::spawn(move || cable::watch(folder, hub, true, flag));
+        thread::spawn(move || cable::watch(folder, hub, flag));
         log::info!("syncing {} as {:?}", root.display(), self.pc_name);
         *running = Some(Running { server, announcer, stop });
         self.set_phase(Phase::Running);
