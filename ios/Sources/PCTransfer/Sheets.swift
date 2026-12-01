@@ -1,0 +1,350 @@
+import SwiftUI
+
+// MARK: - conflict
+
+struct ConflictSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let pair: ConflictPair
+    let choose: (ConflictChoice) -> Void
+
+    private func version(_ tag: String, _ rel: String) -> some View {
+        let url = model.url(for: rel)
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let kind = FileKind(url: url, isDirectory: false)
+        return HStack(spacing: 12) {
+            FileIcon(kind: kind)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tag)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                if let values {
+                    Text("Edited \(Format.shortDate(values.contentModificationDate ?? .now)) · \(Format.size(Int64(values.fileSize ?? 0)))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Not on this iPhone").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("\((pair.original as NSString).lastPathComponent) changed on both")
+                .font(.title3.bold())
+                .padding(.top, 24)
+            Text("Both copies were kept so nothing was lost.")
+                .foregroundStyle(.secondary)
+            version("From PC", pair.original)
+            version("From iPhone", pair.copy)
+            GlassEffectContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button { choose(.keepPC) } label: { Text("Keep PC's").frame(maxWidth: .infinity, minHeight: 36) }
+                            .buttonStyle(.glass)
+                        Button { choose(.keepPhone) } label: { Text("Keep iPhone's").frame(maxWidth: .infinity, minHeight: 36) }
+                            .buttonStyle(.glass)
+                    }
+                    Button { choose(.keepBoth) } label: { Text("Keep both").frame(maxWidth: .infinity, minHeight: 36) }
+                        .buttonStyle(.glassProminent)
+                }
+            }
+            .font(.headline)
+            .padding(.top, 8)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - move
+
+struct MoveSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let items: [FileItem]
+    let moveTo: (String) -> Void
+
+    @State private var creating = false
+    @State private var folderName = ""
+    @State private var folders: [String] = []
+
+    private func allowed(_ folder: String) -> Bool {
+        !items.contains { $0.isDirectory && (folder == $0.rel || folder.hasPrefix($0.rel + "/")) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button { moveTo("") } label: {
+                    Label("PC Transfer", systemImage: "house")
+                }
+                ForEach(folders.filter(allowed), id: \.self) { folder in
+                    Button { moveTo(folder) } label: {
+                        Label((folder as NSString).lastPathComponent, systemImage: "folder")
+                            .padding(.leading, CGFloat(folder.filter { $0 == "/" }.count) * 18)
+                    }
+                }
+            }
+            .navigationTitle(items.count == 1 ? "Move \"\(items[0].name)\"" : "Move \(items.count) Items")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { creating = true } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                }
+            }
+            .alert("New Folder", isPresented: $creating) {
+                TextField("Name", text: $folderName)
+                Button("Create") {
+                    if model.createFolder(named: folderName, in: "") != nil { folders = model.allFolders() }
+                    folderName = ""
+                }
+                Button("Cancel", role: .cancel) { folderName = "" }
+            }
+            .onAppear { folders = model.allFolders() }
+        }
+    }
+}
+
+// MARK: - info
+
+struct FileInfoSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let item: FileItem
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 14) {
+                        Thumbnail(item: item, side: 64)
+                        Text(item.name).font(.headline).lineLimit(3)
+                    }
+                }
+                Section {
+                    LabeledContent("Kind", value: item.isDirectory ? "Folder" : (item.url.pathExtension.uppercased() + " file"))
+                    if !item.isDirectory { LabeledContent("Size", value: Format.size(item.size)) }
+                    LabeledContent("Modified", value: item.modified.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("Where", value: item.folder.isEmpty ? "PC Transfer" : "PC Transfer › " + item.folder.replacingOccurrences(of: "/", with: " › "))
+                }
+                if let activity = model.activity(for: item.rel) {
+                    Section("Last sync") {
+                        LabeledContent(activity.label.title, value: activity.date.formatted(date: .abbreviated, time: .shortened))
+                    }
+                }
+            }
+            .navigationTitle("Info")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - pairing
+
+struct PairingSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+    @State private var asked = false
+    @State private var working = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+
+    private var pcName: String {
+        if case let .notPaired(name) = model.status { return name }
+        return model.pcDisplayName
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 54))
+                    .foregroundStyle(.tint)
+                    .padding(.top, 12)
+                Text("Pair with \(pcName)")
+                    .font(.title2.bold())
+                Text(asked
+                     ? "Enter the 6-digit code shown in the notification on the PC."
+                     : "The PC will show a code in a notification. You only need to do this once.")
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.secondary)
+                if asked {
+                    TextField("000000", text: $code)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
+                        .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                        .multilineTextAlignment(.center)
+                        .padding(.vertical, 10)
+                        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                        .focused($focused)
+                        .onChange(of: code) { _, new in
+                            code = String(new.filter(\.isNumber).prefix(6))
+                        }
+                }
+                if let error {
+                    Text(error).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                }
+                Spacer()
+                Button {
+                    Task { await go() }
+                } label: {
+                    HStack {
+                        if working { ProgressView().tint(.white) }
+                        Text(asked ? "Pair" : "Show code on PC")
+                    }
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(working || (asked && code.count != 6))
+                if asked {
+                    Button("Send a new code") {
+                        asked = false
+                        code = ""
+                        Task { await go() }
+                    }
+                    .font(.subheadline)
+                }
+            }
+            .padding(24)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Not now", role: .cancel) {
+                        model.pairingRequest = nil
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .interactiveDismissDisabled(working)
+    }
+
+    private func go() async {
+        working = true
+        error = nil
+        defer { working = false }
+        do {
+            if asked {
+                try await model.confirmPairing(code: code)
+                dismiss()
+                await model.sync()
+            } else {
+                try await model.requestPairingCode()
+                asked = true
+                focused = true
+            }
+        } catch {
+            self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
+
+// MARK: - settings
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var address = ""
+    @State private var showPairing = false
+    @State private var copied = false
+    @State private var confirmForget = false
+
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(model.saved.pcName ?? "PC", text: $name)
+                        .onSubmit { model.setCustomPCName(name) }
+                    LabeledContent("Status", value: model.isPaired ? "Paired" : "Not paired")
+                    if model.isPaired {
+                        Button("Forget This PC", role: .destructive) { confirmForget = true }
+                    } else {
+                        Button("Pair with PC") { showPairing = true }
+                    }
+                } header: {
+                    Text("PC name")
+                } footer: {
+                    Text("Shown in the status at the top. Leave empty to use the PC's own name.")
+                }
+
+                Section {
+                    TextField("Find automatically", text: $address)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onSubmit { model.setManualAddress(address) }
+                } header: {
+                    Text("PC address")
+                } footer: {
+                    Text("Leave empty to find the PC on your Wi-Fi automatically. Otherwise enter its address, like 192.168.1.20.")
+                }
+
+                Section {
+                    Text("PC Transfer syncs when you open it, when you pull down on the list, and now and then in the background.")
+                    Text("To sync whenever you get home: in the Shortcuts app, go to Automation › New Automation › Wi-Fi, choose your network and Run Immediately, then add the Open URLs action with this link:")
+                    HStack {
+                        Text(verbatim: "pctransfer://sync").font(.body.monospaced())
+                        Spacer()
+                        Button(copied ? "Copied" : "Copy") {
+                            UIPasteboard.general.string = "pctransfer://sync"
+                            copied = true
+                        }
+                    }
+                } header: {
+                    Text("Automatic sync")
+                }
+
+                Section {
+                    LabeledContent("Files app", value: "On My iPhone › PC Transfer")
+                    LabeledContent("Version", value: version)
+                } footer: {
+                    Text("Needs the PC and iPhone on the same Wi-Fi. Files replaced by a sync are kept for 30 days.")
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        model.setCustomPCName(name)
+                        model.setManualAddress(address)
+                        dismiss()
+                    }
+                }
+            }
+            .confirmationDialog("Forget this PC?", isPresented: $confirmForget, titleVisibility: .visible) {
+                Button("Forget", role: .destructive) { model.forgetPC() }
+            } message: {
+                Text("You'll need to pair again to sync. Files on both sides stay where they are.")
+            }
+            .sheet(isPresented: $showPairing) { PairingSheet() }
+            .onAppear {
+                name = model.saved.customPCName ?? ""
+                address = model.saved.manualAddress ?? ""
+            }
+        }
+    }
+}
