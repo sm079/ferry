@@ -158,14 +158,24 @@ class FolderTests(unittest.TestCase):
         (self.root / ".replaced" / "20260101-000000" / "c.txt").write_text("x")
         self.assertEqual(set(w.scan(self.root)), {"d/a.txt"})
 
+    def test_internal_files_live_in_one_folder(self):
+        # loose files from older versions are moved in
+        (self.root / ".wifi-state-abc.json").write_text("{}")
+        (self.root / ".replaced" / "20260101-000000").mkdir(parents=True)
+        folder = w.Folder(self.root)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [w.META_DIR])
+        self.assertTrue((self.root / w.STATE_DIR / "abc.json").exists())
+        self.assertTrue((self.root / w.REPLACED_DIR / "20260101-000000").is_dir())
+        self.assertEqual(folder.state_file("x").parent, self.root / w.STATE_DIR)
+
     def test_purge_removes_only_old_replaced_folders(self):
         now = datetime(2026, 12, 1, 12, 0, 0)
         old = (now - timedelta(days=31)).strftime("%Y%m%d-%H%M%S")
         new = (now - timedelta(days=2)).strftime("%Y%m%d-%H%M%S")
         for name in (old, new, "keep-me"):
-            (self.root / ".replaced" / name).mkdir(parents=True)
+            (self.root / w.REPLACED_DIR / name).mkdir(parents=True)
         self.folder.purge_replaced(now)
-        left = {p.name for p in (self.root / ".replaced").iterdir()}
+        left = {p.name for p in (self.root / w.REPLACED_DIR).iterdir()}
         self.assertEqual(left, {new, "keep-me"})
 
 

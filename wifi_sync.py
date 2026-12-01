@@ -24,21 +24,27 @@ Moves and renames are repeated on the other side: a synced file that vanished
 from one place while a file of the same size and modification time appeared
 elsewhere on the same side is treated as moved, not deleted and re-added.
 
-On the PC, replaced and deleted files go to the hidden ".replaced" folder.
+Everything the server keeps for itself (sync state, replaced and deleted files,
+unfinished uploads) lives in one hidden ".pctransfer" folder in the root.
 
 The root stays tidy: a file that lands directly in it, on either side, is moved
 into a folder for its type ("Photos & Videos", "Documents", "Apps" or "Other",
 the same groups the app filters by). --keep-root turns this off.
 
 Transfers can be paused and resumed: downloads honour "Range: bytes=N-", and
-uploads arrive in chunks (X-Offset / X-Total-Size) collected in the hidden
-".partial" folder until the file is complete.
+uploads arrive in chunks (X-Offset / X-Total-Size) collected in
+".pctransfer/partial" until the file is complete.
 
 Only paired phones can use the server: the app asks to pair, the PC shows a
 6-digit code in a notification, and the app trades that code for a token.
 
 Usage:
-    python wifi_sync.py [folder] [--port 8765]
+    python wifi_sync.py FOLDER --install    run now and at every login
+    python wifi_sync.py --uninstall         stop it and remove from login
+    python wifi_sync.py FOLDER              run in this window
+
+This is separate from the cable sync (autostart.py): its own folder, login item
+and log (wifi-sync.log).
 """
 
 import argparse
@@ -52,6 +58,7 @@ import os
 import secrets
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -68,8 +75,11 @@ SERVICE_TYPE = "_pctransfer._tcp"
 DEFAULT_PORT = 8765
 PROTOCOL_VERSION = 1
 DEVICES_FILE = HERE / "wifi-devices.json"
-REPLACED_DIR = ".replaced"
-PARTIAL_DIR = ".partial"
+# the server's own files, kept together in one hidden folder so the root stays clean
+META_DIR = ".pctransfer"
+STATE_DIR = f"{META_DIR}/state"
+REPLACED_DIR = f"{META_DIR}/replaced"
+PARTIAL_DIR = f"{META_DIR}/partial"
 KEEP_PARTIAL = timedelta(days=7)
 KEEP_REPLACED = timedelta(days=30)
 MTIME_SLACK_NS = 2 * 10**9
@@ -337,9 +347,26 @@ class Folder:
         self.lock = threading.RLock()
         self._part_locks = {}
         root.mkdir(parents=True, exist_ok=True)
+        self._make_meta_dir()
+
+    def _make_meta_dir(self):
+        """Create the hidden folder for the server's own files, moving in any older loose ones."""
+        meta = self.root / META_DIR
+        (self.root / STATE_DIR).mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            ctypes.windll.kernel32.SetFileAttributesW(str(meta), 0x2)  # FILE_ATTRIBUTE_HIDDEN
+        for old in self.root.glob(".wifi-state-*.json"):
+            key = old.name[len(".wifi-state-"):]
+            target = self.root / STATE_DIR / key
+            if not target.exists():
+                os.replace(old, target)
+        for old_name, new in ((".replaced", REPLACED_DIR), (".partial", PARTIAL_DIR)):
+            old = self.root / old_name
+            if old.is_dir() and not (self.root / new).exists():
+                os.replace(old, self.root / new)
 
     def state_file(self, device_id):
-        return self.root / f".wifi-state-{_hash(device_id)[:12]}.json"
+        return self.root / STATE_DIR / f"{_hash(device_id)[:12]}.json"
 
     def load_state(self, device_id):
         raw = _read_json(self.state_file(device_id), {})
@@ -363,7 +390,7 @@ class Folder:
         return self.root / clean_rel(rel)
 
     def set_aside(self, rel):
-        """Move an existing file into .replaced/<timestamp>/ so it can be recovered."""
+        """Move an existing file into .pctransfer/replaced/<timestamp>/ so it can be recovered."""
         src = self.path(rel)
         if not src.is_file():
             return
@@ -866,16 +893,108 @@ def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=
     return server, ad
 
 
+# --------------------------------------------------------------------------- login item
+
+APP_NAME = "PC Transfer Wi-Fi Sync"
+LOG_FILE = HERE / "wifi-sync.log"
+STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
+SHORTCUT = STARTUP_DIR / f"{APP_NAME}.lnk"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def acquire_single_instance():
+    """Return True if no other copy of the server is running (Windows named mutex)."""
+    if sys.platform != "win32":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    acquire_single_instance.handle = kernel32.CreateMutexW(None, False, "Local\\PCTransferWiFiSync")
+    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+
+
+def _powershell(script):
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                          capture_output=True, text=True, creationflags=NO_WINDOW)
+
+
+def stop_running():
+    """End background copies of this server (not this process). Returns their process ids."""
+    script = str(HERE / "wifi_sync.py").replace("'", "''")
+    out = _powershell(
+        "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -like '*{script}*' -and $_.ProcessId -ne {os.getpid()} }} | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }").stdout
+    return out.split()
+
+
+def pythonw():
+    exe = Path(sys.executable)
+    candidate = exe.with_name("pythonw.exe")
+    return candidate if candidate.exists() else exe
+
+
+def install(folder: Path, keep_root=False):
+    if sys.platform != "win32":
+        sys.exit("--install is only supported on Windows.")
+    args = f'"{HERE / "wifi_sync.py"}" "{folder}"' + (" --keep-root" if keep_root else "")
+    esc = lambda s: str(s).replace("'", "''")
+    result = _powershell(
+        f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{esc(SHORTCUT)}');"
+        f"$s.TargetPath = '{esc(pythonw())}';"
+        f"$s.Arguments = '{esc(args)}';"
+        f"$s.WorkingDirectory = '{esc(HERE)}';"
+        f"$s.Description = '{APP_NAME}';"
+        "$s.Save()")
+    if result.returncode:
+        sys.exit(f"Couldn't create the login item: {result.stderr.strip()}")
+    print(f"Installed: the Wi-Fi sync server starts at every login ({SHORTCUT}).")
+    if stop_running():
+        print("Replaced the copy that was already running.")
+    cmd = [str(pythonw()), str(HERE / "wifi_sync.py"), str(folder)] + (["--keep-root"] if keep_root else [])
+    subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS, close_fds=True)
+    print(f"Server started for {folder}. Log: {LOG_FILE}")
+    print("If Windows asks, allow Python through the firewall on private networks.")
+
+
+def uninstall():
+    if SHORTCUT.exists():
+        SHORTCUT.unlink()
+        print("Removed from login startup.")
+    else:
+        print("Not installed at login.")
+    if stop_running():
+        print("Stopped the running server.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("folder", nargs="?", default=str(HERE / "share"))
+    parser.add_argument("folder", nargs="?", help="PC folder to keep in sync with the app")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--keep-root", action="store_true",
                         help="leave loose files in the folder's root instead of sorting them into folders")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--install", action="store_true", help="run now and at every login")
+    group.add_argument("--uninstall", action="store_true", help="stop and remove from login")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    server, ad = start(Path(args.folder).resolve(), args.port, tidy=not args.keep_root)
-    print("Open the PC Transfer app on the iPhone (same Wi-Fi). Ctrl+C to stop.")
+
+    if args.uninstall:
+        return uninstall()
+    if not args.folder:
+        parser.error("give the folder to sync, e.g. python wifi_sync.py \"D:\\PC Transfer\"")
+    folder = Path(args.folder).resolve()
+    if args.install:
+        return install(folder, args.keep_root)
+
+    handlers = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+    if sys.stdout is not None:  # pythonw has no console
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if not acquire_single_instance():
+        log.info("another copy is already running; exiting")
+        return
+    server, ad = start(folder, args.port, tidy=not args.keep_root)
+    if sys.stdout is not None:
+        print("Open the PC Transfer app on the iPhone (same Wi-Fi). Ctrl+C to stop.")
     try:
         while True:
             time.sleep(3600)

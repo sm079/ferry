@@ -18,12 +18,13 @@ The iPhone app in `ios/` keeps its own **PC Transfer** folder (also shown in
 the Files app under **On My iPhone › PC Transfer**) identical to a folder on
 the PC whenever both are on the same Wi-Fi.
 
-On the PC, the background watcher serves the folder automatically:
+It is completely separate from the cable sync below: its own PC folder,
+login item and log. On the PC:
 
 ```
-python autostart.py --install                          # cable + Wi-Fi share/, at every login
-python autostart.py --install --wifi-folder "D:\Sync"  # Wi-Fi app syncs a folder of its own
-python wifi_sync.py "D:\Sync"                          # or just the Wi-Fi server, in this window
+python wifi_sync.py "D:\PC Transfer" --install   # serve that folder now and at every login
+python wifi_sync.py --uninstall                  # stop it and remove it from login
+python wifi_sync.py "D:\PC Transfer"             # or run it in this window
 ```
 
 The Wi-Fi network must be set to **Private** in Windows, and Python allowed
@@ -40,7 +41,7 @@ On the iPhone, open the app. The first time, it asks to pair: the PC shows a
   twice, with the iPhone's copy renamed `name (iPhone).ext` until you choose
   one in the app. If one side was edited and the other deleted, the edit wins.
 - **Nothing is lost by accident:** deleted and replaced files are kept for 30
-  days (`.replaced/` in the PC folder), and a side that is suddenly completely
+  days (in the hidden `.pctransfer` folder, which holds all the sync's own files), and a side that is suddenly completely
   empty passes on no deletions.
 - **Tidy root:** files never sit loose in the folder's root. Anything that lands
   there, on either side, is moved into **Photos & Videos**, **Documents**,

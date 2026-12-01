@@ -3,3 +3,4 @@ __pycache__/
 *.part
 autostart.log
 wifi-devices.json
+wifi-sync.log

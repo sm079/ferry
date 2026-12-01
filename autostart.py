@@ -12,10 +12,6 @@ Usage:
     python autostart.py --once [folder] [--app ID]      sync once now and exit
     python autostart.py --list-apps                     apps that can hold the folder
     python autostart.py [folder] [--app ID]             run the watcher in this window
-
-The same background process also serves a folder over Wi-Fi to the PC
-Transfer iPhone app (see wifi_sync.py): the same folder by default, or the one
-given with --wifi-folder. --no-wifi turns that off.
 """
 
 import argparse
@@ -29,7 +25,6 @@ from pathlib import Path
 
 import apple_usb
 import sync
-import wifi_sync
 from winnotify import notify
 
 APP_NAME = "PC iPhone Transfer"
@@ -158,11 +153,10 @@ def pythonw():
     return candidate if candidate.exists() else exe
 
 
-def install(folder: Path, app=None, no_wifi=False, wifi_folder=None):
+def install(folder: Path, app=None):
     if sys.platform != "win32":
         sys.exit("--install is only supported on Windows.")
-    extra = ((f' --app "{app}"' if app else "") + (" --no-wifi" if no_wifi else "")
-             + (f' --wifi-folder "{wifi_folder}"' if wifi_folder else ""))
+    extra = f' --app "{app}"' if app else ""
     args = f'"{HERE / "autostart.py"}" "{folder}"{extra}'
     esc = lambda s: str(s).replace("'", "''")
     script = (
@@ -178,8 +172,7 @@ def install(folder: Path, app=None, no_wifi=False, wifi_folder=None):
     print(f"Installed: watcher will start at every login ({SHORTCUT}).")
     if stop_running_watchers():
         print("Replaced the watcher that was already running.")
-    cmd = ([str(pythonw()), str(HERE / "autostart.py"), str(folder)] + (["--app", app] if app else [])
-           + (["--no-wifi"] if no_wifi else []) + (["--wifi-folder", str(wifi_folder)] if wifi_folder else []))
+    cmd = [str(pythonw()), str(HERE / "autostart.py"), str(folder)] + (["--app", app] if app else [])
     subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS,
                      close_fds=True)
     print("Watcher started. Plug in the iPhone (unlocked) to sync.")
@@ -206,16 +199,11 @@ def main():
     group.add_argument("--uninstall", action="store_true", help="stop and remove from login")
     group.add_argument("--once", action="store_true", help="sync once and exit")
     group.add_argument("--list-apps", action="store_true", help="list usable iPhone apps")
-    parser.add_argument("--wifi-folder",
-                        help="folder to sync with the iPhone app over Wi-Fi (default: the same folder)")
-    parser.add_argument("--no-wifi", action="store_true",
-                        help="don't serve the folder to the iPhone app over Wi-Fi")
     args = parser.parse_args()
     folder = Path(args.folder).resolve()
 
     if args.install:
-        wifi_folder = Path(args.wifi_folder).resolve() if args.wifi_folder else None
-        return install(folder, args.app, args.no_wifi, wifi_folder)
+        return install(folder, args.app)
     if args.uninstall:
         return uninstall()
 
@@ -233,11 +221,6 @@ def main():
         log.info("another watcher is already running; exiting")
         return
     try:
-        if not args.no_wifi:
-            try:
-                wifi_sync.start(Path(args.wifi_folder).resolve() if args.wifi_folder else folder)
-            except OSError as exc:
-                log.warning("Wi-Fi sync not started: %s", exc)
         watch(folder, args.app)
     except KeyboardInterrupt:
         log.info("stopped")
