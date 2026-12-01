@@ -134,6 +134,15 @@ struct FolderView: View {
         selection.formIntersection(Set(loaded.map(\.id)))
     }
 
+    /// Runs a menu item's action once the menu has closed: a picker (or the paste prompt) opened
+    /// while the menu is still closing is sometimes dropped, so the tap seems to do nothing.
+    private func afterMenu(_ action: @escaping () -> Void) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            action()
+        }
+    }
+
     private func chooseFolder() {
         pickingFolder = true
         showImporter = true
@@ -598,9 +607,9 @@ struct FolderView: View {
                     syncButton
 
                     Menu {
-                        Button { showPhotos = true } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
-                        Button { pickingFolder = false; showImporter = true } label: { Label("Files", systemImage: "folder") }
-                        Button { model.paste(into: path) } label: { Label("Paste", systemImage: "doc.on.clipboard") }
+                        Button { afterMenu { showPhotos = true } } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
+                        Button { afterMenu { pickingFolder = false; showImporter = true } } label: { Label("Files", systemImage: "folder") }
+                        Button { afterMenu { model.paste(into: path) } } label: { Label("Paste", systemImage: "doc.on.clipboard") }
                     } label: {
                         Image(systemName: "plus")
                             .font(.title2.weight(.semibold))
