@@ -68,7 +68,6 @@ struct FolderView: View {
             if gridView { grid } else { list }
         }
         .navigationTitle(title)
-        .toolbarTitleDisplayMode(.inlineLarge)
         .toolbar { toolbar }
         .safeAreaInset(edge: .bottom) { bottomBar }
         .task(id: "\(model.revision)|\(search)|\(path)") { load() }
