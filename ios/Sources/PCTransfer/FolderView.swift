@@ -70,7 +70,6 @@ struct FolderView: View {
         .navigationTitle(title)
         .toolbar { toolbar }
         .safeAreaInset(edge: .bottom) { bottomBar }
-        .refreshable { await model.sync() }
         .task(id: "\(model.revision)|\(search)|\(path)") { load() }
     }
 
@@ -129,53 +128,52 @@ struct FolderView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
             if isRoot {
-                if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
-                    TotalCard()
-                } else {
-                    StatusPill {
-                        if case .notPaired = model.status { showPairing = true } else { showSettings = true }
-                    }
-                }
-            }
-            searchRow
-            ScrollView(.horizontal, showsIndicators: false) {
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(KindFilter.allCases) { option in
-                            Button(option.title) { withAnimation(.snappy) { filter = option } }
-                                .font(.subheadline)
-                                .buttonStyle(filter == option ? AnyButtonStyle(.glassProminent) : AnyButtonStyle(.glass))
+                Group {
+                    if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
+                        TotalCard()
+                    } else {
+                        StatusPill {
+                            if case .notPaired = model.status { showPairing = true } else { showSettings = true }
                         }
                     }
-                    .padding(.vertical, 2)
+                }
+                .padding(.horizontal, 16)
+            }
+            searchRow
+                .padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(KindFilter.allCases) { option in
+                        FilterChip(title: option.title, selected: filter == option) {
+                            withAnimation(.snappy) { filter = option }
+                        }
+                    }
                 }
             }
-            .scrollClipDisabled()
+            .contentMargins(.horizontal, 16, for: .scrollContent)
         }
     }
 
     private var searchRow: some View {
-        GlassEffectContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("Search files", text: $search)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                    if !search.isEmpty {
-                        Button { search = "" } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search files", text: $search)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !search.isEmpty {
+                    Button { search = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 14)
-                .frame(height: 44)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                sortMenu
             }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            sortMenu
         }
     }
 
@@ -210,11 +208,12 @@ struct FolderView: View {
         } label: {
             Image(systemName: "arrow.up.arrow.down")
                 .font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
                 .frame(width: 44, height: 44)
+                .background(Color(.secondarySystemGroupedBackground), in: Circle())
         }
         .menuStyle(.button)
-        .buttonStyle(.glass)
-        .buttonBorderShape(.circle)
+        .buttonStyle(.plain)
     }
 
     private var countText: String {
@@ -226,88 +225,98 @@ struct FolderView: View {
     private var listHeader: some View {
         HStack {
             Text(countText)
+                .foregroundStyle(.secondary)
             Spacer()
             Button(selecting ? "Done" : "Select") {
                 withAnimation { selecting ? endSelection() : (selecting = true) }
             }
-            .font(.subheadline.weight(.regular))
-            .textCase(nil)
         }
+        .font(.subheadline)
+        .padding(.horizontal, 32)
+        .padding(.top, 22)
+        .padding(.bottom, 8)
     }
 
     // MARK: - list and grid
 
     private var list: some View {
-        List(selection: $selection) {
-            Section {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 header
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
-                    .listRowSeparator(.hidden)
-                    .selectionDisabled()
-            }
-            .listSectionSpacing(4)
-            Section {
-                ForEach(items) { item in
-                    row(item)
-                }
-                if items.isEmpty {
-                    emptyState
-                        .padding(.top, 24)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-            } header: {
                 listHeader
+                if items.isEmpty {
+                    emptyState.padding(.top, 32)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 { Divider().padding(.leading, selecting ? 100 : 62) }
+                            row(item)
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .padding(.horizontal, 16)
+                }
             }
+            .padding(.bottom, 16)
         }
-        .listStyle(.insetGrouped)
-        .environment(\.editMode, .constant(selecting ? .active : .inactive))
+        .background(Color(.systemGroupedBackground))
+    }
+
+    @ViewBuilder
+    private func selectionMark(_ item: FileItem) -> some View {
+        if selecting {
+            let selected = selection.contains(item.id)
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .font(.title3)
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .opacity(item.isRemote ? 0.3 : 1)
+        }
     }
 
     @ViewBuilder
     private func row(_ item: FileItem) -> some View {
-        let content = FileRow(item: item, activity: model.recentActivity(for: item.rel), isConflict: isUnresolved(item),
-                              state: model.transferState(for: item)) { model.togglePause(item.rel) }
+        let content = HStack(spacing: 12) {
+            selectionMark(item)
+            FileRow(item: item, activity: model.recentActivity(for: item.rel), isConflict: isUnresolved(item),
+                    state: model.transferState(for: item)) { model.togglePause(item.rel) }
+            if item.isDirectory && !selecting {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(Rectangle())
         Group {
             if item.isDirectory && !selecting {
                 NavigationLink(value: item.rel) { content }
+                    .buttonStyle(.plain)
             } else {
                 content.onTapGesture { open(item) }
             }
         }
-        .tag(item.id)
-        .selectionDisabled(item.isRemote)
         .contextMenu { menu(for: item) }
-        .swipeActions(edge: .trailing) {
-            if !item.isRemote {
-                Button(role: .destructive) { model.delete([item]) } label: { Label("Delete", systemImage: "trash") }
-                if !item.isDirectory {
-                    ShareLink(item: item.url) { Label("Share", systemImage: "square.and.arrow.up") }
-                        .tint(.blue)
-                }
-            }
-        }
     }
 
     private var grid: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 0) {
                 header
                 listHeader
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .padding(.horizontal, 6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 14)], spacing: 18) {
                     ForEach(items) { item in
                         gridCell(item)
                     }
                 }
-                if items.isEmpty { emptyState.padding(.top, 24) }
+                .padding(.horizontal, 16)
+                if items.isEmpty { emptyState.padding(.top, 32) }
             }
-            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
         }
+        .background(Color(.systemGroupedBackground))
     }
 
     @ViewBuilder
@@ -363,7 +372,7 @@ struct FolderView: View {
                 ContentUnavailableView {
                     Label("No files yet", systemImage: "arrow.left.arrow.right")
                 } description: {
-                    Text("Files you put in the PC's share folder appear here. Tap + to send files to the PC.")
+                    Text("Files you put in the PC Transfer folder on your PC appear here. Tap + to send files to the PC.")
                 }
             }
         }
@@ -565,13 +574,22 @@ struct ConflictPair: Identifiable {
     var id: String { copy }
 }
 
-/// Lets the filter buttons switch between the two glass styles.
-struct AnyButtonStyle: PrimitiveButtonStyle {
-    private let make: (Configuration) -> AnyView
+/// A filter button under the search field.
+struct FilterChip: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
 
-    init<S: PrimitiveButtonStyle>(_ style: S) {
-        make = { AnyView(style.makeBody(configuration: $0)) }
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(selected ? .semibold : .regular))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .foregroundStyle(selected ? Color.white : Color.primary)
+                .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color(.secondarySystemGroupedBackground)),
+                            in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
-
-    func makeBody(configuration: Configuration) -> some View { make(configuration) }
 }

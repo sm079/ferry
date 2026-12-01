@@ -43,16 +43,16 @@ struct ConflictSheet: View {
                 .foregroundStyle(.secondary)
             version("From PC", pair.original)
             version("From iPhone", pair.copy)
-            GlassEffectContainer(spacing: 10) {
+            Group {
                 VStack(spacing: 10) {
                     HStack(spacing: 10) {
                         Button { choose(.keepPC) } label: { Text("Keep PC's").frame(maxWidth: .infinity, minHeight: 36) }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                         Button { choose(.keepPhone) } label: { Text("Keep iPhone's").frame(maxWidth: .infinity, minHeight: 36) }
-                            .buttonStyle(.glass)
+                            .buttonStyle(.bordered)
                     }
                     Button { choose(.keepBoth) } label: { Text("Keep both").frame(maxWidth: .infinity, minHeight: 36) }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(.borderedProminent)
                 }
             }
             .font(.headline)
@@ -192,7 +192,8 @@ struct PairingSheet: View {
                         .font(.system(size: 34, weight: .semibold, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .padding(.vertical, 10)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 18))
+                        .background(Color(.secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .focused($focused)
                         .onChange(of: code) { _, new in
                             code = String(new.filter(\.isNumber).prefix(6))
@@ -212,7 +213,7 @@ struct PairingSheet: View {
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 40)
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(.borderedProminent)
                 .disabled(working || (asked && code.count != 6))
                 if asked {
                     Button("Send a new code") {

@@ -265,7 +265,7 @@ struct StatusPill: View {
             }
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
     }
 }
 
@@ -345,7 +345,8 @@ struct TotalCard: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .glassEffect(.regular, in: .rect(cornerRadius: 26))
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private func legend(_ color: Color, _ text: String) -> some View {
