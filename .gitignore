@@ -1,8 +1,7 @@
-share/
 __pycache__/
 *.part
-autostart.log
+
+# Ferry server runtime files (pairing tokens, log)
 ferry-devices.json
-ferry.log
 wifi-devices.json
-wifi-sync.log
+ferry.log

@@ -43,8 +43,8 @@ Usage:
     python ferry.py --uninstall         stop it and remove from login
     python ferry.py FOLDER              run in this window
 
-This is separate from the cable sync (autostart.py): its own folder, login item
-and log (ferry.log).
+Pairings are kept in ferry-devices.json and activity in ferry.log, both next
+to this script.
 """
 
 import argparse
