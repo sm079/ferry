@@ -1,6 +1,6 @@
 [package]
 name = "ferry"
-version = "0.2.1"
+version = "0.2.2"
 description = "Ferry for Windows: keeps a PC folder and an iPhone folder the same, over Wi-Fi and the cable"
 edition = "2021"
 publish = false
