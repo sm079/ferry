@@ -8,12 +8,32 @@ pc/     the PC side: a small server (Python standard library only)
   ferry.py        sync rules, Wi-Fi server, pairing, Bonjour, login item
   cable.py        sync over the USB cable
   apple_usb.py    talks to the iPhone through Apple's USB driver
+  hub.py          sync progress, history and settings, for the tray app
   winnotify.py    Windows notifications
   tests/          unit tests for the sync rules and the HTTP API
+windows/  Ferry.exe, the tray app (Rust, Tauri)
 ios/    the iPhone app (SwiftUI), built with xtool
 ```
 
-## On the PC
+## On the PC: the tray app
+
+`Ferry.exe` puts Ferry in the taskbar's corner. It starts the sync server in
+the background (or uses one that's already running) and starts it again if it
+stops. Click the icon for a panel showing whether the iPhone can be reached
+over Wi-Fi and the cable, the sync in progress and recent syncs; right-click
+for the menu. Settings has the synced folder, start with Windows, the cable,
+notifications (by default only when something needs you, like a pairing
+code) and paired iPhones. It follows the Windows light or dark theme.
+
+```
+cd windows
+cargo build --release          # windows/target/release/Ferry.exe
+```
+
+It needs Python on the PATH and finds `pc/ferry.py` above itself, so run it
+from where it's built (or set `FERRY_PC` to the `pc` folder).
+
+## On the PC: the server alone
 
 ```
 python pc/ferry.py "D:\Ferry" --install   # sync that folder, now and at every login
@@ -34,7 +54,8 @@ on. Bonjour (installed with Apple's software) lets the app find the PC by
 itself; otherwise type the PC's address into the app's Settings.
 
 Pairings are stored in `pc/ferry-devices.json` and activity is logged to
-`pc/ferry.log`.
+`pc/ferry.log`. Settings live in `pc/ferry-config.json`, and the history of
+recent syncs in the folder's hidden `.ferry`.
 
 ## Over the cable
 
