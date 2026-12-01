@@ -157,7 +157,7 @@ class LocalApiTests(unittest.TestCase):
         self.pair()
         status = self.call("GET", "/local/status")
         self.assertEqual((status["folder"], status["files"], status["bytes"]), (str(self.root), 1, 5))
-        self.assertEqual(status["notifications"], "needed")
+        self.assertEqual((status["notifications"], status["cable_enabled"], status["paused"]), ("needed", True, False))
         self.assertIsNone(status["pairing"])
         self.assertEqual([d["name"] for d in status["devices"]], ["Test Phone"])
         self.call("POST", "/api/sync/plan", {"files": {}})
@@ -202,10 +202,12 @@ class LocalApiTests(unittest.TestCase):
         changed = mock.Mock()
         self.server.on_folder_changed = changed
         new = Path(self.tmp.name) / "Somewhere Else" / "My Sync"
-        with mock.patch.object(w, "CONFIG_FILE", self.config):
-            reply = self.call("POST", "/local/folder", {"path": str(new)})
-            self.assertTrue(reply["restarting"])
-            self.assertEqual(w.saved_folder(), new)
+        before = w.CONFIG_FILE.read_bytes() if w.CONFIG_FILE.exists() else None
+        reply = self.call("POST", "/local/folder", {"path": str(new)})
+        self.assertTrue(reply["restarting"])
+        self.assertEqual(w.saved_folder(self.config), new)
+        # the server's own settings file, never the real one
+        self.assertEqual(w.CONFIG_FILE.read_bytes() if w.CONFIG_FILE.exists() else None, before)
         self.assertTrue(new.is_dir())
         changed.assert_called_once()
         with self.assertRaises(urllib.error.HTTPError):

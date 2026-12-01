@@ -271,13 +271,16 @@ class Hub:
             return {
                 "folder": str(self.root),
                 **self.folder_stats(),
-                **self.settings(),
+                "paused": self.paused,
+                "notifications": self.notifications,
+                "cable_enabled": self.cable_enabled,
                 "wifi": wifi,
                 "cable": dict(self.cable),
                 "now": self._now_snapshot(),
                 "last": {"when": last[0]["when"], "route": last[0]["route"]} if last else None,
                 "pairing": pairing,
-                "devices": [dict(d, seen=self.wifi_seen.get(d["id"], (None, None))[1]) for d in devices],
+                "devices": [dict(d, name=self.phone_names.get(d.get("folder_id")) or d["name"],
+                                 seen=self.wifi_seen.get(d["id"], (None, None))[1]) for d in devices],
             }
 
 

@@ -1038,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             folder.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise HttpError(HTTPStatus.BAD_REQUEST, f"can't use {folder}: {exc}")
-        save_folder(folder)
+        save_folder(folder, self.server.hub.config_file)
         log.info("the synced folder is now %s; restarting", folder)
         self._send_json({"ok": True, "folder": str(folder), "restarting": True})
         self.server.on_folder_changed()
@@ -1103,12 +1103,12 @@ def describe(summary):
 
 
 def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=True,
-          on_synced=None, tidy=True, config_file=CONFIG_FILE):
+          on_synced=None, tidy=True, config_file=None):
     """Start the server in a background thread. Returns (server, advertisement)."""
     store = Folder(folder)
     store.purge_replaced()
     name = pc_name()
-    hub = Hub(store.root, config_file, scan, notify, WIFI_IDLE_SECONDS)
+    hub = Hub(store.root, config_file or CONFIG_FILE, scan, notify, WIFI_IDLE_SECONDS)
     if on_synced is None:
         on_synced = lambda device, summary: hub.synced("wifi", device, summary, describe)  # noqa: E731
     try:
@@ -1164,16 +1164,16 @@ def pythonw():
     return candidate if candidate.exists() else exe
 
 
-def saved_folder(config_file=CONFIG_FILE):
+def saved_folder(config_file=None):
     """The folder chosen last time, or None."""
-    folder = _read_json(config_file, {}).get("folder")
+    folder = _read_json(config_file or CONFIG_FILE, {}).get("folder")
     return Path(folder) if isinstance(folder, str) and folder else None
 
 
-def save_folder(folder: Path, config_file=CONFIG_FILE):
-    config = _read_json(config_file, {})
+def save_folder(folder: Path, config_file=None):
+    config = _read_json(config_file or CONFIG_FILE, {})
     config["folder"] = str(folder)
-    _write_json(config_file, config)
+    _write_json(config_file or CONFIG_FILE, config)
 
 
 def install(folder: Path, keep_root=False, no_cable=False):
