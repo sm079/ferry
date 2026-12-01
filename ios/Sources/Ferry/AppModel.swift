@@ -602,14 +602,25 @@ final class AppModel {
     // MARK: - cable
 
     /// The PC syncing this folder over the USB cable right now, or nil. While the iPhone is plugged
-    /// in, the PC leaves a note in the folder's .ferry and refreshes it every few seconds.
+    /// in, the PC leaves a note in the folder's .ferry and refreshes it every 4 seconds; once
+    /// unplugged it can't, so a note older than 12 seconds means the cable is gone. While files
+    /// are being copied the PC can't refresh it either, so then it counts for 3 minutes.
     func cablePC() -> String? {
         guard folderAccess == .ready,
               let data = try? Data(contentsOf: docs.appendingPathComponent(".ferry/cable.json")),
               let note = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pc = note["pc"] as? String, let at = note["at"] as? Double,
-              abs(Date.now.timeIntervalSince1970 - at) < 20 else { return nil }
-        return pc
+              let pc = note["pc"] as? String, let at = note["at"] as? Double else { return nil }
+        let age = abs(Date.now.timeIntervalSince1970 - at)
+        let copying = note["copying"] as? Bool ?? false
+        return age < (copying ? 180 : 12) ? pc : nil
+    }
+
+    /// True while the PC is reachable over Wi-Fi, which wins over showing the cable.
+    private var wifiConnected: Bool {
+        switch status {
+        case .found, .syncing: true
+        default: isSyncing
+        }
     }
 
     /// Wi-Fi can't reach the PC, but the cable is syncing: say so.
@@ -639,16 +650,20 @@ final class AppModel {
                 guard let self else { return }
                 if let pc = self.cablePC() {
                     self.cableConnected(pc)
-                    if !self.isSyncing { self.status = .cable(pc) }
+                    if !self.wifiConnected { self.status = .cable(pc) }
                     let now = self.fingerprint()
                     if now != self.folderFingerprint {
                         self.folderFingerprint = now
                         self.touched()
                     }
                 } else if self.cablePCName != nil {
+                    // unplugged: see whether the PC is there over Wi-Fi instead
                     self.cablePCName = nil
-                    if case .cable = self.status { self.status = .idle }
                     self.touched()
+                    if case .cable = self.status {
+                        self.status = .idle
+                        Task { await self.sync() }
+                    }
                 }
                 try? await Task.sleep(for: .seconds(2))
             }

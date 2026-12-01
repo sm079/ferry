@@ -29,7 +29,7 @@ const POLL: Duration = Duration::from_secs(2);
 /// how often to look for changes on a plugged-in phone (changes on the PC sync at once)
 const PHONE_POLL: Duration = Duration::from_secs(2);
 /// how often to tell the app on the phone that it's connected by cable
-const STATUS_EVERY: Duration = Duration::from_secs(5);
+const STATUS_EVERY: Duration = Duration::from_secs(4);
 /// how long one cable sync may hold the folder before a Wi-Fi sync may take over
 const CLAIM_SECONDS: u64 = 6 * 3600;
 
@@ -38,13 +38,15 @@ pub struct PhoneFolder {
     pub afc: Box<dyn Afc>,
     root: String,
     meta: String,
+    /// the PC named in the note for the app, once the cable watcher has written one
+    note_pc: Option<String>,
 }
 
 impl PhoneFolder {
     pub fn new(mut afc: Box<dyn Afc>) -> usb::Result<PhoneFolder> {
         let meta = format!("{ROOT}/{META_DIR}");
         afc.makedirs(&meta)?;
-        Ok(PhoneFolder { afc, root: ROOT.into(), meta })
+        Ok(PhoneFolder { afc, root: ROOT.into(), meta, note_pc: None })
     }
 
     fn path(&self, rel: &str) -> usb::Result<String> {
@@ -66,11 +68,12 @@ impl PhoneFolder {
         Ok(id)
     }
 
-    /// Leaves a note for the Ferry app: this PC is connected by cable and syncing this folder.
-    /// The app shows "Connected by cable" while the note is fresh, when it can't reach the PC
-    /// over Wi-Fi.
-    pub fn write_status(&mut self, pc_name: &str) -> usb::Result<()> {
-        let note = serde_json::json!({"pc": pc_name, "at": util::now_epoch()});
+    /// Leaves a note for the Ferry app: this PC is connected by cable. The app takes it as "still
+    /// connected" for a few seconds, or for a few minutes when it says files are being copied
+    /// (the PC can't refresh it in the middle of a long copy).
+    pub fn write_status(&mut self, pc_name: &str, copying: bool) -> usb::Result<()> {
+        self.note_pc = Some(pc_name.to_string());
+        let note = serde_json::json!({"pc": pc_name, "at": util::now_epoch(), "copying": copying});
         let file = format!("{}/cable.json", self.meta);
         self.afc.write_bytes(&format!("{file}.part"), note.to_string().as_bytes())?;
         if self.afc.stat(&file)?.is_some() {
@@ -204,6 +207,9 @@ pub fn run_sync(folder: &Folder, phone: &mut PhoneFolder, hub: &Hub, name: &str)
     }
     if !transfers.is_empty() {
         hub.begin("cable", name, transfers);
+        if let Some(pc) = phone.note_pc.clone() {
+            phone.write_status(&pc, true)?;
+        }
     }
     let stamp = util::stamp();
     let mut failed = 0;
@@ -405,7 +411,7 @@ pub fn watch(folder: Arc<Folder>, hub: Arc<Hub>, pc_name: String, pc_changes: Re
         }
         // tell the app on the phone it's connected by cable, even without Wi-Fi
         if ok && s.last_status.map(|t| t.elapsed() >= STATUS_EVERY).unwrap_or(true) {
-            match s.phone.write_status(&pc_name) {
+            match s.phone.write_status(&pc_name, false) {
                 Ok(()) => s.last_status = Some(Instant::now()),
                 Err(_) => ok = false,
             }
@@ -754,11 +760,16 @@ pub mod tests {
     #[test]
     fn leaves_a_status_note_for_the_app() {
         let mut r = rig();
-        r.phone.write_status("Test PC").unwrap();
-        r.phone.write_status("Test PC").unwrap(); // replaces the last one
+        r.phone.write_status("Test PC", false).unwrap();
+        r.phone.write_status("Test PC", false).unwrap(); // replaces the last one
         let note: serde_json::Value = serde_json::from_slice(&r.afc.get(".ferry/cable.json").unwrap()).unwrap();
-        assert_eq!(note["pc"], "Test PC");
+        assert_eq!((note["pc"].as_str(), note["copying"].as_bool()), (Some("Test PC"), Some(false)));
         assert!(note["at"].as_f64().unwrap() > 1.7e9);
         assert!(r.phone.scan().unwrap().is_empty()); // it's hidden from the sync
+        // a sync that copies files says so first, since the note can't be refreshed mid-copy
+        r.pc_put("a.txt", b"x", T0);
+        r.sync();
+        let note: serde_json::Value = serde_json::from_slice(&r.afc.get(".ferry/cable.json").unwrap()).unwrap();
+        assert_eq!(note["copying"], true);
     }
 }
