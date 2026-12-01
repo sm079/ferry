@@ -85,6 +85,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, urlparse
 
+from hub import Hub
 from winnotify import notify
 
 HERE = Path(__file__).resolve().parent
@@ -93,6 +94,8 @@ DEFAULT_PORT = 8765
 PROTOCOL_VERSION = 1
 DEVICES_FILE = HERE / "ferry-devices.json"
 CONFIG_FILE = HERE / "ferry-config.json"
+# where the tray app finds the running server (its port), while it runs
+RUN_FILE = HERE / "ferry-run.json"
 OLD_DEVICES_FILE = HERE / "wifi-devices.json"  # before the rename to Ferry
 # the server's own files, kept together in one hidden folder so the root stays clean
 META_DIR = ".ferry"
@@ -109,6 +112,7 @@ CHUNK = 1 << 20
 # a Wi-Fi sync counts as running until this long after its last request
 WIFI_IDLE_SECONDS = 120
 BUSY_CABLE = "the iPhone is syncing over the cable right now; try again when it's done"
+PAUSED = "syncing is paused on the PC"
 
 log = logging.getLogger("wifi")
 
@@ -362,6 +366,24 @@ class Devices:
                 info["folder_id"] = folder_id
                 _write_json(self.path, {"devices": self.data})
 
+    def folder_of(self, device_id):
+        with self.lock:
+            return (self.data.get(device_id) or {}).get("folder_id")
+
+    def listing(self):
+        """Paired phones, for the tray app."""
+        with self.lock:
+            return [{"id": device_id, "name": info.get("name", "iPhone"), "paired": info.get("paired"),
+                     "folder_id": info.get("folder_id")}
+                    for device_id, info in self.data.items()]
+
+    def forget(self, device_id):
+        with self.lock:
+            if self.data.pop(device_id, None) is not None:
+                _write_json(self.path, {"devices": self.data})
+                return True
+            return False
+
     def state_key(self, device_id):
         """The phone folder's id once the app has reported it; older apps use their device id."""
         with self.lock:
@@ -603,11 +625,21 @@ class Pairing:
     def __init__(self):
         self.lock = threading.Lock()
         self.code = None
+        self.phone = None
         self.expires = 0.0
         self.tries = 0
 
-    def new_code(self):
+    def showing(self):
+        """The code on show, for the tray app, or None."""
         with self.lock:
+            left = self.expires - time.monotonic()
+            if not self.code or left <= 0:
+                return None
+            return {"phone": self.phone, "code": self.code, "expires_in": int(left)}
+
+    def new_code(self, phone=None):
+        with self.lock:
+            self.phone = phone
             self.code = f"{secrets.randbelow(10**6):06d}"
             self.expires = time.monotonic() + PAIR_CODE_SECONDS
             self.tries = 0
@@ -628,14 +660,16 @@ class SyncServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
-    def __init__(self, address, folder: Folder, devices: Devices, name, on_synced=None, tidy=True):
+    def __init__(self, address, folder: Folder, devices: Devices, name, on_synced=None, tidy=True, hub=None):
         super().__init__(address, Handler)
         self.tidy = tidy
         self.folder = folder
         self.devices = devices
         self.pc_name = name
         self.pairing = Pairing()
+        self.hub = hub or Hub(folder.root, folder.root / META_DIR / "settings.json", scan, notify)
         self.on_synced = on_synced or (lambda device, summary: None)
+        self.on_folder_changed = lambda: None
 
 
 class HttpError(Exception):
@@ -682,13 +716,23 @@ class Handler(BaseHTTPRequestHandler):
         who = self.server.devices.check(token)
         if not who:
             raise HttpError(HTTPStatus.UNAUTHORIZED, "not paired")
-        return who
+        device_id, name = who
+        name = self.server.hub.phone_name(self.server.devices.folder_of(device_id), name)
+        self.server.hub.seen_wifi(device_id, name)
+        return device_id, name
+
+    def _local(self):
+        """The tray app's requests: only from this PC, and never from a web page (custom header)."""
+        if self.client_address[0] not in ("127.0.0.1", "::1") or self.headers.get("X-Ferry-Local") != "1":
+            raise HttpError(HTTPStatus.FORBIDDEN, "only for the Ferry app on this PC")
 
     def _key(self, device_id):
         return self.server.devices.state_key(device_id)
 
     def _claim(self):
         """Keep this Wi-Fi sync marked as running; refuse while the cable is syncing."""
+        if self.server.hub.paused:
+            raise HttpError(HTTPStatus.SERVICE_UNAVAILABLE, PAUSED)
         if not self.server.folder.claim("wifi", WIFI_IDLE_SECONDS):
             raise HttpError(HTTPStatus.SERVICE_UNAVAILABLE, BUSY_CABLE)
 
@@ -728,10 +772,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._dispatch({"/api/info": self.info, "/api/file": self.get_file,
-                        "/api/upload": self.upload_status})
+                        "/api/upload": self.upload_status,
+                        "/local/status": self.local_status, "/local/history": self.local_history})
 
     def do_POST(self):
         self._dispatch({
+            "/local/settings": self.local_settings,
+            "/local/forget": self.local_forget,
+            "/local/folder": self.local_folder,
             "/api/pair/request": self.pair_request,
             "/api/pair/confirm": self.pair_confirm,
             "/api/sync/plan": self.plan,
@@ -755,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         code = self.server.pairing.new_code()
         phone = str(body.get("name") or "An iPhone")[:60]
+        self.server.pairing.phone = phone
         log.info("pairing requested by %s", phone)
         notify("Pair with Ferry", f"{phone} wants to sync. Code: {code}")
         self._send_json({"ok": True})
@@ -772,7 +821,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"token": token, "name": self.server.pc_name})
 
     def plan(self):
-        device_id, _ = self._auth()
+        device_id, name = self._auth()
         body = self._json_body()
         files = body.get("files")
         if not isinstance(files, dict):
@@ -788,12 +837,14 @@ class Handler(BaseHTTPRequestHandler):
                 skipped.append(rel)
         self._claim()
         actions = plan_sync(self.server.folder, self._key(device_id), phone, self.server.tidy)
+        self.server.hub.wifi_planned(device_id, name, actions, phone)
         self._send_json({"actions": actions, "skipped": skipped})
 
     def get_file(self):
         self._auth()
         self._claim()
-        p = self.server.folder.path(self._query_path())
+        rel = self._query_path()
+        p = self.server.folder.path(rel)
         try:
             f = open(p, "rb")
         except OSError:
@@ -822,7 +873,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Mtime-Ns", str(st.st_mtime_ns))
             self.end_headers()
-            shutil.copyfileobj(f, self.wfile, CHUNK)
+            sent = start
+            while chunk := f.read(CHUNK):
+                self.wfile.write(chunk)
+                sent += len(chunk)
+                self.server.hub.progress(rel, sent)
 
     def upload_status(self):
         """How much of an upload the PC already has, so a paused upload can carry on."""
@@ -869,6 +924,7 @@ class Handler(BaseHTTPRequestHandler):
                     out.write(chunk)
                     remaining -= len(chunk)
             have = offset + length
+            self.server.hub.progress(rel, have)
             complete = have == total
             if complete:
                 os.utime(part, ns=(mtime, mtime))
@@ -877,6 +933,7 @@ class Handler(BaseHTTPRequestHandler):
                     folder.set_aside(rel)
                     os.replace(part, dest)
                     folder.update_state(self._key(device_id), {rel: (total, mtime)})
+                self.server.hub.wifi_received(device_id, rel)
                 log.info("<- %s", rel)
         self._send_json({"ok": True, "offset": have, "complete": complete})
 
@@ -895,6 +952,8 @@ class Handler(BaseHTTPRequestHandler):
                 log.info("-> %s", rel)
         self.server.folder.release("wifi")
         summary = body.get("summary") or {}
+        self.server.hub.wifi_done(device_id, list(changes), summary)
+        self.server.hub.forget_stats()
         self.server.on_synced(name, summary)
         self._send_json({"ok": True})
 
@@ -930,6 +989,59 @@ class Handler(BaseHTTPRequestHandler):
             folder.update_state(self._key(device_id), {rel: None})
         log.info("set aside %s", rel)
         self._send_json({"ok": True})
+
+
+    # ---- the tray app on this PC
+
+    def local_status(self):
+        self._local()
+        server = self.server
+        self._send_json(server.hub.status(server.pairing.showing(), server.devices.listing()))
+
+    def local_history(self):
+        self._local()
+        try:
+            limit = max(1, min(200, self._query_int("limit")))
+        except HttpError:
+            limit = 50
+        self._send_json({"history": self.server.hub.history(limit)})
+
+    def local_settings(self):
+        self._local()
+        body = self._json_body()
+        try:
+            self.server.hub.change(paused=body.get("paused"), notifications=body.get("notifications"),
+                                   cable=body.get("cable"))
+        except ValueError as exc:
+            raise HttpError(HTTPStatus.BAD_REQUEST, str(exc))
+        log.info("settings: %s", self.server.hub.settings())
+        self._send_json(self.server.hub.settings())
+
+    def local_forget(self):
+        self._local()
+        device_id = str(self._json_body().get("device_id") or "")
+        if not self.server.devices.forget(device_id):
+            raise HttpError(HTTPStatus.NOT_FOUND, "no such phone")
+        log.info("forgot a paired phone")
+        self._send_json({"ok": True})
+
+    def local_folder(self):
+        """Switch to another PC folder. The server stops; the tray app starts it again on the new one."""
+        self._local()
+        raw = self._json_body().get("path")
+        folder = Path(raw) if isinstance(raw, str) and raw else None
+        if not folder or not folder.is_absolute():
+            raise HttpError(HTTPStatus.BAD_REQUEST, "give a full folder path")
+        if folder.exists() and not folder.is_dir():
+            raise HttpError(HTTPStatus.BAD_REQUEST, f"{folder} is a file, not a folder")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HttpError(HTTPStatus.BAD_REQUEST, f"can't use {folder}: {exc}")
+        save_folder(folder)
+        log.info("the synced folder is now %s; restarting", folder)
+        self._send_json({"ok": True, "folder": str(folder), "restarting": True})
+        self.server.on_folder_changed()
 
 
 # --------------------------------------------------------------------------- bonjour
@@ -988,32 +1100,24 @@ def describe(summary):
     return ", ".join(parts)
 
 
-def default_on_synced(device, summary):
-    text = describe(summary)
-    if text:
-        log.info("synced with %s over Wi-Fi: %s", device, text)
-        notify(f"{device} synced", text)
-
-
-def log_cable_sync(device, summary):
-    text = describe(summary)
-    if text:
-        log.info("synced with %s over the cable: %s", device, text)
 
 
 def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=True,
-          on_synced=default_on_synced, tidy=True):
+          on_synced=None, tidy=True, config_file=CONFIG_FILE):
     """Start the server in a background thread. Returns (server, advertisement)."""
     store = Folder(folder)
     store.purge_replaced()
     name = pc_name()
+    hub = Hub(store.root, config_file, scan, notify, WIFI_IDLE_SECONDS)
+    if on_synced is None:
+        on_synced = lambda device, summary: hub.synced("wifi", device, summary, describe)  # noqa: E731
     try:
-        server = SyncServer(("0.0.0.0", port), store, Devices(devices_file), name, on_synced, tidy)
+        server = SyncServer(("0.0.0.0", port), store, Devices(devices_file), name, on_synced, tidy, hub)
     except OSError:
         if port == 0:
             raise
         log.warning("port %d is busy; using another one", port)
-        server = SyncServer(("0.0.0.0", 0), store, Devices(devices_file), name, on_synced, tidy)
+        server = SyncServer(("0.0.0.0", 0), store, Devices(devices_file), name, on_synced, tidy, hub)
     actual = server.server_address[1]
     threading.Thread(target=server.serve_forever, name="ferry", daemon=True).start()
     ad = Advertisement(name, actual) if advertise else None
@@ -1114,7 +1218,11 @@ def sync_once(folder: Path, tidy=True):
     devices = apple_usb.list_devices()
     if not devices:
         sys.exit("No iPhone connected by USB.")
-    result = cable.sync_device(Folder(folder), *devices[0], tidy=tidy)
+    store = Folder(folder)
+    hub = Hub(store.root, CONFIG_FILE, scan, notify)
+    hub.paused = False  # an explicit --once runs even while paused
+    hub.cable_enabled = True
+    result = cable.sync_device(store, hub, *devices[0], tidy=tidy)
     if result is None:
         sys.exit("A Wi-Fi sync is running; try again when it's done.")
     name, summary = result
@@ -1175,18 +1283,23 @@ def main():
         log.info("another copy is already running; exiting")
         return
     server, ad = start(folder, args.port, tidy=not args.keep_root)
-    if not args.no_cable:
-        import cable
-        threading.Thread(target=cable.watch, name="cable", daemon=True,
-                         args=(server.folder, not args.keep_root, log_cable_sync)).start()
+    stop = threading.Event()
+    server.on_folder_changed = stop.set
+    if args.no_cable:
+        server.hub.change(cable=False)
+    import cable
+    threading.Thread(target=cable.watch, name="cable", daemon=True,
+                     args=(server.folder, server.hub, not args.keep_root)).start()
+    _write_json(RUN_FILE, {"pid": os.getpid(), "port": server.server_address[1], "folder": str(folder)})
     if sys.stdout is not None:
         print("Open Ferry on the iPhone (same Wi-Fi), or plug it in. Ctrl+C to stop.")
     try:
-        while True:
-            time.sleep(3600)
+        stop.wait()
+        time.sleep(0.5)  # let the answer to the tray app go out
     except KeyboardInterrupt:
         pass
     finally:
+        RUN_FILE.unlink(missing_ok=True)
         if ad:
             ad.close()
         server.shutdown()

@@ -304,14 +304,21 @@ class AFC:
     def _close(self, handle):
         self._call(OP_FILE_CLOSE, struct.pack("<Q", handle))
 
-    def upload(self, local_path, remote_path):
-        """Copy a local file to the device (via a temp name, so it's never half-written)."""
+    def upload(self, local_path, remote_path, progress=None):
+        """Copy a local file to the device (via a temp name, so it's never half-written).
+
+        progress(bytes_sent) is called after each chunk, when given.
+        """
         tmp = remote_path + ".part"
         handle = self._open(tmp, MODE_WRONLY)
+        sent = 0
         try:
             with open(local_path, "rb") as f:
                 while chunk := f.read(CHUNK):
                     self._call(OP_FILE_WRITE, struct.pack("<Q", handle), chunk)
+                    sent += len(chunk)
+                    if progress:
+                        progress(sent)
         finally:
             self._close(handle)
         if self.stat(remote_path):
@@ -337,8 +344,9 @@ class AFC:
         finally:
             self._close(handle)
 
-    def download(self, remote_path, local_path):
+    def download(self, remote_path, local_path, progress=None):
         handle = self._open(remote_path, MODE_RDONLY)
+        got = 0
         try:
             with open(local_path, "wb") as f:
                 while True:
@@ -346,6 +354,9 @@ class AFC:
                     if not body:
                         break
                     f.write(body)
+                    got += len(body)
+                    if progress:
+                        progress(got)
         finally:
             self._close(handle)
 

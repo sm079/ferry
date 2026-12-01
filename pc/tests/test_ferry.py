@@ -203,7 +203,7 @@ class ServerTests(unittest.TestCase):
         self.notify = patcher.start()
         self.addCleanup(patcher.stop)
         self.server, _ = w.start(self.root, port=0, devices_file=base / "devices.json",
-                                 advertise=False, tidy=self.tidy,
+                                 advertise=False, tidy=self.tidy, config_file=base / "config.json",
                                  on_synced=lambda d, s: self.synced.append((d, s)))
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.token = None

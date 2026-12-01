@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 
 import apple_usb
 import ferry
-from winnotify import notify
+from hub import _history_file as history_file
 
 log = logging.getLogger("cable")
 
@@ -125,53 +125,74 @@ class PhoneFolder:
             if stamp < cutoff:
                 self.afc.remove_all(f"{base}/{name}")
 
-    def send(self, local: Path, rel, mtime_ns):
+    def send(self, local: Path, rel, mtime_ns, progress=None):
         """Copy a PC file to the phone with the PC's modification time."""
         self._make_parent(rel)
-        self.afc.upload(str(local), self.path(rel))
+        self.afc.upload(str(local), self.path(rel), progress)
         self.afc.set_mtime(self.path(rel), mtime_ns)
 
-    def receive(self, rel, local: Path):
-        self.afc.download(self.path(rel), str(local))
+    def receive(self, rel, local: Path, progress=None):
+        self.afc.download(self.path(rel), str(local), progress)
 
 
-def run_sync(folder: ferry.Folder, phone: PhoneFolder, tidy=True):
+def run_sync(folder: ferry.Folder, phone: PhoneFolder, hub=None, name="iPhone", tidy=True):
     """One sync of the PC folder with the phone folder. Returns the summary counts.
 
     The caller holds the folder's "cable" claim. A lost connection (ConnectionError)
-    ends the sync; a file that fails on its own is counted and skipped.
+    ends the sync; a file that fails on its own is counted and skipped. Progress
+    and the history entry go to `hub` (the tray app's view), when given.
     """
     key = phone.folder_id()
+    if hub:
+        hub.name_phone(key, name)
     phone.purge_replaced()
-    actions = ferry.plan_sync(folder, key, phone.scan(), tidy)
+    files = phone.scan()
+    actions = ferry.plan_sync(folder, key, files, tidy)
+    transfers = {a["path"]: ("down", a.get("size") or 0) for a in actions if a["op"] == "download"}
+    transfers.update({a["path"]: ("up", (files.get(a["path"]) or (0,))[0])
+                      for a in actions if a["op"] == "upload"})
+    if hub and transfers:
+        hub.begin("cable", name, transfers)
+    report = (lambda rel: (lambda done: hub.progress(rel, done))) if hub else (lambda rel: None)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    failed = 0
+    failed, done = 0, [history_file(a) for a in actions if a["op"] in ("moved_on_pc", "deleted_on_pc")]
     # first the moves and deletions, as the app does, then the copies
     ordered = ([a for a in actions if a["op"] in ("rename", "delete")]
                + [a for a in actions if a["op"] in ("upload", "download")])
-    for action in ordered:
-        rel = action["path"]
-        try:
-            if action["op"] == "rename":
-                phone.move(rel, action["to"], action.get("prune", True))
-                log.info("moved on the iPhone: %s -> %s", rel, action["to"])
-            elif action["op"] == "delete":
-                phone.set_aside(rel, stamp)
-                phone.prune_empty_parents(rel)
-                log.info("deleted on the iPhone: %s", rel)
-            elif action["op"] == "upload":
-                _phone_to_pc(folder, phone, key, rel)
-            elif action["op"] == "download":
-                _pc_to_phone(folder, phone, key, rel, stamp)
-        except ConnectionError:
-            raise
-        except (apple_usb.DeviceError, OSError, ValueError) as exc:
-            failed += 1
-            log.warning("failed: %s %s (%s)", action["op"], rel, exc)
-    return ferry.summarize(actions, failed)
+    try:
+        for action in ordered:
+            rel = action["path"]
+            try:
+                if action["op"] == "rename":
+                    phone.move(rel, action["to"], action.get("prune", True))
+                    log.info("moved on the iPhone: %s -> %s", rel, action["to"])
+                elif action["op"] == "delete":
+                    phone.set_aside(rel, stamp)
+                    phone.prune_empty_parents(rel)
+                    log.info("deleted on the iPhone: %s", rel)
+                elif action["op"] == "upload":
+                    _phone_to_pc(folder, phone, key, rel, report(rel))
+                elif action["op"] == "download":
+                    _pc_to_phone(folder, phone, key, rel, stamp, report(rel))
+                if hub and action["op"] in ("upload", "download"):
+                    hub.file_done(rel)
+                done.append(history_file(action))
+            except ConnectionError:
+                raise
+            except (apple_usb.DeviceError, OSError, ValueError) as exc:
+                failed += 1
+                log.warning("failed: %s %s (%s)", action["op"], rel, exc)
+    finally:
+        summary = ferry.summarize(actions, failed)
+        if hub:
+            hub.end()
+            hub.record("cable", name, summary, done)
+            if done:
+                hub.forget_stats()
+    return summary
 
 
-def _phone_to_pc(folder: ferry.Folder, phone: PhoneFolder, key, rel):
+def _phone_to_pc(folder: ferry.Folder, phone: PhoneFolder, key, rel, progress=None):
     info = phone.info(rel)
     if not info:
         raise FileNotFoundError(f"{rel} is gone from the iPhone")
@@ -180,7 +201,7 @@ def _phone_to_pc(folder: ferry.Folder, phone: PhoneFolder, key, rel):
     part = folder.root / ferry.PARTIAL_DIR / f"cable-{ferry._hash(f'{key}|{rel}')[:24]}"
     part.parent.mkdir(parents=True, exist_ok=True)
     try:
-        phone.receive(rel, part)
+        phone.receive(rel, part, progress)
         if part.stat().st_size != size:
             raise OSError(f"{rel} changed while it was copied")
         os.utime(part, ns=(mtime, mtime))
@@ -194,11 +215,11 @@ def _phone_to_pc(folder: ferry.Folder, phone: PhoneFolder, key, rel):
     log.info("<- %s", rel)
 
 
-def _pc_to_phone(folder: ferry.Folder, phone: PhoneFolder, key, rel, stamp):
+def _pc_to_phone(folder: ferry.Folder, phone: PhoneFolder, key, rel, stamp, progress=None):
     src = folder.path(rel)
     st = src.stat()
     phone.set_aside(rel, stamp)
-    phone.send(src, rel, st.st_mtime_ns)
+    phone.send(src, rel, st.st_mtime_ns, progress)
     folder.update_state(key, {rel: (st.st_size, st.st_mtime_ns)})
     log.info("-> %s", rel)
 
@@ -219,19 +240,23 @@ def open_phone(device_id, udid):
     return PhoneFolder(afc), name
 
 
-def sync_device(folder: ferry.Folder, device_id, udid, tidy=True):
-    """Sync with the plugged-in iPhone, unless a Wi-Fi sync is running.
+def sync_device(folder: ferry.Folder, hub, device_id, udid, tidy=True):
+    """Sync with the plugged-in iPhone, unless syncing is paused or a Wi-Fi sync is running.
 
-    Returns (phone name, summary), or None when Wi-Fi is busy.
+    Returns (phone name, summary), or None when it didn't sync.
     """
+    if hub.paused or not hub.cable_enabled:
+        return None
     if not folder.claim("cable", CLAIM_SECONDS):
         return None
     try:
         phone, name = open_phone(device_id, udid)
         try:
-            return name, run_sync(folder, phone, tidy)
+            hub.set_cable("syncing", name)
+            return name, run_sync(folder, phone, hub, name, tidy)
         finally:
             phone.afc.close()
+            hub.set_cable("plugged", name)
     finally:
         folder.release("cable")
 
@@ -240,11 +265,15 @@ def changed(summary):
     return any(v for v in summary.values())
 
 
-def watch(folder: ferry.Folder, tidy=True, on_synced=None):
+def watch(folder: ferry.Folder, hub, tidy=True):
     """Sync whenever an iPhone is plugged in, and every few seconds while it stays plugged in."""
-    on_synced = on_synced or (lambda name, summary: None)
-    connected, last_sync, problem, service_down = None, 0.0, None, False
+    connected, name, last_sync, problem, service_down = None, None, 0.0, None, False
     while True:
+        if not hub.cable_enabled:
+            hub.set_cable("off")
+            connected = None
+            time.sleep(POLL_SECONDS)
+            continue
         try:
             devices = apple_usb.list_devices()
             service_down = False
@@ -253,32 +282,37 @@ def watch(folder: ferry.Folder, tidy=True, on_synced=None):
                 log.warning("Apple Mobile Device Service not reachable; cable sync is off "
                             "until the Apple Devices app is installed")
                 service_down = True
+            hub.set_cable("no_service")
             time.sleep(10)
             continue
         if not devices:
             if connected:
                 log.info("iPhone unplugged")
-            connected, problem = None, None
+            connected, name, problem = None, None, None
+            hub.set_cable("none")
             time.sleep(POLL_SECONDS)
             continue
         device_id, udid = devices[0]
         first = connected != udid
+        if first:
+            hub.set_cable("plugged", name)
         if first or time.monotonic() - last_sync >= RESYNC_SECONDS:
             try:
-                result = sync_device(folder, device_id, udid, tidy)
+                result = sync_device(folder, hub, device_id, udid, tidy)
                 if result is not None:
                     name, summary = result
                     last_sync = time.monotonic()
                     if first:
                         log.info("%s plugged in", name)
                     if changed(summary):
-                        on_synced(name, summary)
+                        hub.synced("cable", name, summary, ferry.describe)
                     connected, problem = udid, None
             except (apple_usb.DeviceError, OSError) as exc:
                 msg = str(exc)
+                hub.set_cable("problem", name, msg)
                 if msg != problem:
                     log.warning("cable sync failed: %s", msg)
                     problem = msg
                     if isinstance(exc, apple_usb.DeviceError):
-                        notify("Ferry couldn't sync over the cable", msg[:200])
+                        hub.problem("Ferry couldn't sync over the cable", msg[:200])
         time.sleep(POLL_SECONDS)

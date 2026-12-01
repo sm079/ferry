@@ -3,6 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -76,13 +77,17 @@ class FakeAFC:
     def write_bytes(self, path, data):
         self.files[path] = [bytes(data), time.time_ns()]
 
-    def upload(self, local, remote):
+    def upload(self, local, remote, progress=None):
         if self._parent(remote) not in self.dirs:
             raise self._missing()
         self.files[remote] = [Path(local).read_bytes(), time.time_ns()]
+        if progress:
+            progress(len(self.files[remote][0]))
 
-    def download(self, remote, local):
+    def download(self, remote, local, progress=None):
         Path(local).write_bytes(self.files[remote][0])
+        if progress:
+            progress(len(self.files[remote][0]))
 
     # helpers for the tests
     def put(self, rel, data, mtime):
@@ -198,7 +203,8 @@ class CableSyncTest(unittest.TestCase):
 
     def test_one_sync_at_a_time(self):
         self.assertTrue(self.folder.claim("wifi", 60))
-        self.assertIsNone(cable.sync_device(self.folder, 1, "udid"))  # skipped, Wi-Fi is busy
+        hub = mock.Mock(paused=False, cable_enabled=True)
+        self.assertIsNone(cable.sync_device(self.folder, hub, 1, "udid"))  # skipped, Wi-Fi is busy
         self.folder.release("wifi")
         self.assertTrue(self.folder.claim("cable", 60))
         self.assertFalse(self.folder.claim("wifi", 60))
