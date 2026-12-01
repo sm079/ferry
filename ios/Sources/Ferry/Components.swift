@@ -284,65 +284,11 @@ struct Thumbnail: View {
     }
 }
 
-/// "Laptop found · synced 2 min ago" and friends.
-struct StatusPill: View {
+/// The card at the top of the screen. It's always there: while files have to move it shows the
+/// sync's progress (or that it's paused, connecting or waiting); otherwise the PC's status.
+struct SyncCard: View {
     @Environment(AppModel.self) private var model
     var action: () -> Void
-
-    private var dotColor: Color {
-        switch model.status {
-        case .found, .syncing: .green
-        case .looking, .idle: .gray
-        case .notPaired: .orange
-        case .failed: .red
-        }
-    }
-
-    private func text(now: Date) -> String {
-        let name = model.pcDisplayName
-        switch model.status {
-        case .idle:
-            if let last = model.saved.lastSync { return "Synced \(Format.ago(last))" }
-            return model.isPaired ? "Not connected" : "Looking for your PC…"
-        case .looking:
-            return "Looking for your PC…"
-        case .found, .syncing:
-            if let waiting = model.pendingSummary { return "\(name) · \(waiting)" }
-            if model.isSyncing { return "Syncing with \(name)…" }
-            if let last = model.saved.lastSync { return "\(name) found · synced \(Format.ago(last))" }
-            return "\(name) found"
-        case .notPaired(let pc):
-            return "Tap to pair with \(pc)"
-        case .failed(let message):
-            return message
-        }
-    }
-
-    var body: some View {
-        Button(action: action) {
-            TimelineView(.periodic(from: .now, by: 30)) { context in
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 9, height: 9)
-                        .background(Circle().fill(dotColor.opacity(0.25)).padding(-3))
-                    Text(text(now: context.date))
-                        .font(.subheadline)
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-            }
-        }
-        .buttonStyle(.plain)
-        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-    }
-}
-
-/// The whole sync's progress: replaces the pill while files move or are paused.
-struct TotalCard: View {
-    @Environment(AppModel.self) private var model
 
     private func timeLeft(_ seconds: Double) -> String {
         if seconds < 60 { return "less than a minute left" }
@@ -352,74 +298,167 @@ struct TotalCard: View {
         return String(format: "about %.1f h left", hours)
     }
 
+    private var hasWork: Bool { !model.pending.isEmpty || model.hasTransfers }
+    private var paused: Bool { model.saved.pausedAll && !model.pending.isEmpty }
+
+    private var dotColor: Color {
+        if paused { return .orange }
+        switch model.status {
+        case .failed: return .red
+        case .notPaired: return .orange
+        case .looking, .idle: return model.isSyncing ? .green : .gray
+        case .found, .syncing: return .green
+        }
+    }
+
+    /// The PC's status, when nothing has to move.
+    private var statusText: String {
+        let name = model.pcDisplayName
+        switch model.status {
+        case .idle:
+            if model.isSyncing { return "Looking for your PC…" }
+            if let last = model.saved.lastSync { return "Synced \(Format.ago(last))" }
+            return model.isPaired ? "Not connected" : "Looking for your PC…"
+        case .looking:
+            return "Looking for your PC…"
+        case .found, .syncing:
+            if model.isSyncing { return "Checking \(name) for changes…" }
+            if let last = model.saved.lastSync { return "\(name) found · synced \(Format.ago(last))" }
+            return "\(name) found"
+        case .notPaired(let pc):
+            return "Tap to pair with \(pc)"
+        case .failed(let message):
+            return message
+        }
+    }
+
+    private enum Phase: Equatable { case status, paused, moving, connecting, stopped }
+
+    private var phase: Phase {
+        if !hasWork { return .status }
+        if paused { return .paused }
+        if !model.activePaths.isEmpty { return .moving }
+        if model.isSyncing { return .connecting }
+        return .stopped
+    }
+
     var body: some View {
+        Button(action: action) {
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                content
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .animation(.snappy, value: phase)
+    }
+
+    private var dot: some View {
+        Circle()
+            .fill(dotColor)
+            .frame(width: 9, height: 9)
+            .background(Circle().fill(dotColor.opacity(0.25)).padding(-3))
+            .padding(.trailing, 2)
+    }
+
+    @ViewBuilder
+    private var content: some View {
         let t = model.totals
-        let paused = model.saved.pausedAll
+        let phase = phase
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                if paused {
-                    Text("Paused · \(t.filesDone) of \(t.files) done").foregroundStyle(.orange)
-                } else {
-                    Text("Syncing \(min(t.filesDone + 1, t.files)) of \(t.files)")
-                }
-                Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                dot.alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
                 Group {
-                    if paused {
+                    switch phase {
+                    case .status:
+                        Text(statusText).font(.subheadline)
+                    case .paused:
+                        Text("Paused · \(t.filesDone) of \(t.files) done").foregroundStyle(.orange)
+                    case .moving:
+                        Text("Syncing \(min(t.filesDone + 1, t.files)) of \(t.files)")
+                    case .connecting:
+                        Text("Connecting to \(model.pcDisplayName)…")
+                    case .stopped:
+                        if case .failed(let message) = model.status {
+                            Text(message)
+                        } else {
+                            Text("Waiting · \(t.filesDone) of \(t.files) done")
+                        }
+                    }
+                }
+                .lineLimit(1)
+                Spacer(minLength: 8)
+                Group {
+                    switch phase {
+                    case .paused, .stopped:
                         Text("\(Format.size(t.bytes - t.done)) left")
-                    } else if let speed = model.bytesPerSecond, speed > 0 {
-                        Text(timeLeft(Double(t.bytes - t.done) / speed))
+                    case .moving:
+                        if let speed = model.bytesPerSecond, speed > 0 {
+                            Text(timeLeft(Double(t.bytes - t.done) / speed))
+                        }
+                    default:
+                        EmptyView()
                     }
                 }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             }
             .font(.headline)
 
-            GeometryReader { geo in
-                let total = max(Double(t.bytes), 1)
-                HStack(spacing: 0) {
-                    if paused {
-                        Rectangle().fill(.gray).frame(width: geo.size.width * Double(t.done) / total)
-                    } else {
-                        Rectangle().fill(Color.ferry).frame(width: geo.size.width * Double(t.downDone) / total)
-                        Rectangle().fill(.green).frame(width: geo.size.width * Double(t.upDone) / total)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .background(.primary.opacity(0.1))
-                .clipShape(Capsule())
-            }
-            .frame(height: 8)
-            .padding(.top, 10)
-
-            HStack {
-                Text("\(Format.size(t.done)) of \(Format.size(t.bytes))")
-                Spacer()
-                if paused {
-                    Text("Resumes where it stopped")
-                } else if t.paused > 0 {
-                    Text("\(t.paused) file\(t.paused == 1 ? "" : "s") paused")
-                } else if let speed = model.bytesPerSecond, speed > 0 {
-                    Text("\(Format.size(Int64(speed)))/s")
-                }
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-            .padding(.top, 8)
-
-            if !paused && t.downBytes > 0 && t.upBytes > 0 {
-                HStack(spacing: 14) {
-                    legend(.ferry, "↓ \(Format.size(t.downDone)) of \(Format.size(t.downBytes))")
-                    legend(.green, "↑ \(Format.size(t.upDone)) of \(Format.size(t.upBytes))")
-                }
-                .padding(.top, 8)
+            if phase != .status {
+                progress(t, phase: phase)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func progress(_ t: AppModel.Totals, phase: Phase) -> some View {
+        let grey = phase == .paused || phase == .stopped
+        GeometryReader { geo in
+            let total = max(Double(t.bytes), 1)
+            HStack(spacing: 0) {
+                if grey {
+                    Rectangle().fill(.gray).frame(width: geo.size.width * Double(t.done) / total)
+                } else {
+                    Rectangle().fill(Color.ferry).frame(width: geo.size.width * Double(t.downDone) / total)
+                    Rectangle().fill(.green).frame(width: geo.size.width * Double(t.upDone) / total)
+                }
+                Spacer(minLength: 0)
+            }
+            .background(.primary.opacity(0.1))
+            .clipShape(Capsule())
+        }
+        .frame(height: 8)
+        .padding(.top, 10)
+
+        HStack {
+            Text("\(Format.size(t.done)) of \(Format.size(t.bytes))")
+            Spacer()
+            if phase == .paused {
+                Text("Resumes where it stopped")
+            } else if t.paused > 0 {
+                Text("\(t.paused) file\(t.paused == 1 ? "" : "s") paused")
+            } else if phase == .moving, let speed = model.bytesPerSecond, speed > 0 {
+                Text("\(Format.size(Int64(speed)))/s")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .padding(.top, 8)
+
+        if !grey && t.downBytes > 0 && t.upBytes > 0 {
+            HStack(spacing: 14) {
+                legend(.ferry, "↓ \(Format.size(t.downDone)) of \(Format.size(t.downBytes))")
+                legend(.green, "↑ \(Format.size(t.upDone)) of \(Format.size(t.upBytes))")
+            }
+            .padding(.top, 8)
+        }
     }
 
     private func legend(_ color: Color, _ text: String) -> some View {

@@ -157,14 +157,8 @@ struct FolderView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Group {
-                if model.hasTransfers || (model.saved.pausedAll && !model.pending.isEmpty) {
-                    TotalCard()
-                } else {
-                    StatusPill {
-                        if case .notPaired = model.status { showPairing = true } else { showSettings = true }
-                    }
-                }
+            SyncCard {
+                if case .notPaired = model.status { showPairing = true } else { showSettings = true }
             }
             .padding(.horizontal, 16)
             searchRow
