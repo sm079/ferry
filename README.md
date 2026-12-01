@@ -1,82 +1,59 @@
 # Ferry
 
-Keep a folder on a Windows PC and a folder on an iPhone identical. The iPhone
-app syncs with the PC over your home Wi-Fi: no accounts, no cloud, no internet.
+Keep a folder on a Windows PC and a folder on an iPhone identical, over your
+home Wi-Fi or the USB cable. No accounts, no cloud, no internet.
 
 ```
-pc/     the PC side: a small server (Python standard library only)
-  ferry.py        sync rules, Wi-Fi server, pairing, Bonjour, login item
-  cable.py        sync over the USB cable
-  apple_usb.py    talks to the iPhone through Apple's USB driver
-  hub.py          sync progress, history and settings, for the tray app
-  winnotify.py    Windows notifications
-  tests/          unit tests for the sync rules and the HTTP API
-windows/  Ferry.exe, the tray app (Rust, Tauri)
-ios/    the iPhone app (SwiftUI), built with xtool
+windows/  Ferry.exe: the sync and its tray app (Rust, Tauri)
+  src/rules.rs     the sync rules: what moves where, moves, conflicts, tidy root
+  src/store.rs     the PC folder and the sync's own records in its .ferry folder
+  src/server.rs    the Wi-Fi server the iPhone app talks to
+  src/usb.rs       the iPhone over USB, through Apple's driver (usbmux, lockdown, AFC)
+  src/cable.rs     the cable sync
+  src/hub.rs       progress, history and settings for the panel
+  src/engine.rs    runs it all on the chosen folder
+  ui/              the tray panel and Settings
+ios/      the iPhone app (SwiftUI), built with xtool
 ```
 
-## On the PC: the tray app
+## On the PC
 
-`Ferry.exe` puts Ferry in the taskbar's corner. It starts the sync server in
-the background (or uses one that's already running) and starts it again if it
-stops. Click the icon for a panel showing whether the iPhone can be reached
-over Wi-Fi and the cable, the sync in progress and recent syncs; right-click
-for the menu. Settings has the synced folder, start with Windows, the cable,
-notifications (by default only when something needs you, like a pairing
-code) and paired iPhones. It follows the Windows light or dark theme.
+Run `Ferry.exe`. It sits in the taskbar's corner: click it for a panel showing
+whether the iPhone can be reached over Wi-Fi and the cable, the sync in
+progress and recent syncs; right-click for the menu. The first time, it asks
+for the folder to sync, which can have any name and be anywhere.
 
-```
-cd windows
-cargo build --release          # windows/target/release/Ferry.exe
-```
+Settings has the synced folder, start with Windows, the cable, notifications
+(by default only when something needs you, like a pairing code) and paired
+iPhones. Everything follows the Windows light or dark theme.
 
-It needs Python on the PATH and finds `pc/ferry.py` above itself, so run it
-from where it's built (or set `FERRY_PC` to the `pc` folder).
+Ferry keeps its settings, pairings and log in `%APPDATA%\Ferry`, and its
+records of each sync in the synced folder's hidden `.ferry`, so the folder can
+be renamed or moved and pointed to again. If the folder is missing (say, a
+drive that isn't plugged in), Ferry doesn't sync until it's back.
 
-## On the PC: the server alone
-
-```
-python pc/ferry.py "D:\Ferry" --install   # sync that folder, now and at every login
-python pc/ferry.py --uninstall           # stop it and remove it from login
-python pc/ferry.py                       # or run it in this window
-python pc/ferry.py --where               # show which folder is synced
-```
-
-The synced folder can have any name and be anywhere. The folder you give is
-saved (in `pc/ferry-config.json`) and used from then on; to change it, run
-`--install` again with the new one. The sync's own records live inside the
-folder, so it can also be renamed or moved and pointed to again. If the folder
-is missing when Ferry starts (say, a drive that isn't plugged in), it doesn't
-sync.
-
-Python must be allowed through the Windows firewall for the network the PC is
-on. Bonjour (installed with Apple's software) lets the app find the PC by
-itself; otherwise type the PC's address into the app's Settings.
-
-Pairings are stored in `pc/ferry-devices.json` and activity is logged to
-`pc/ferry.log`. Settings live in `pc/ferry-config.json`, and the history of
-recent syncs in the folder's hidden `.ferry`.
-
-## Over the cable
-
-While the iPhone is plugged in (and trusts the PC), the same server syncs the
-folder with **On My iPhone › Pages › Ferry** through Apple's own USB driver,
-and again every few seconds while it stays plugged in. It needs Apple's free
-Pages app on the iPhone and the Apple Devices app (or iTunes) on the PC; the
-Ferry app doesn't need to be open, or even installed. It follows the same
-rules as Wi-Fi and shares the record of the last sync with it; only one of the
-two runs at a time.
-
-```
-python pc/ferry.py --once       # sync once over the cable and exit
-python pc/ferry.py --no-cable   # Wi-Fi only
-```
+Windows asks once whether Ferry may use the network: allow it, on public
+networks too if your Wi-Fi is set to public. The app finds the PC by itself;
+Ferry announces itself on the network and doesn't need Apple's Bonjour.
 
 ## On the iPhone
 
-Open the app. The first time, it asks to pair: the PC shows a 6-digit code in
-a notification, which you type into the app. The synced files appear in the
-Files app under **On My iPhone › Ferry**.
+The synced folder is **On My iPhone › Pages › Ferry**: inside Apple's free
+Pages app, so it survives Ferry being deleted and the PC can reach it over the
+cable. The Ferry app's setup screen explains this and asks you to pick it.
+
+The first time, the app asks to pair: the PC shows a 6-digit code, which you
+type into the app. The pairing is kept in the Keychain, so a reinstall doesn't
+need it again.
+
+## Over the cable
+
+While the iPhone is plugged in (and trusts the PC), Ferry syncs the same
+folder through Apple's own USB driver, and again every few seconds while it
+stays plugged in. It needs the Apple Devices app (or iTunes) on the PC and
+Pages on the iPhone; the Ferry app doesn't need to be open, or even installed.
+It follows the same rules as Wi-Fi and shares the record of the last sync with
+it; only one of the two runs at a time.
 
 ## How syncing works
 
@@ -86,26 +63,30 @@ Files app under **On My iPhone › Ferry**.
   twice, with the iPhone's copy renamed `name (iPhone).ext` until you choose
   one in the app. If one side was edited and the other deleted, the edit wins.
 - **Nothing is lost by accident:** deleted and replaced files are kept for 30
-  days in the hidden `.ferry` folder, which holds all the sync's own files. If
-  the iPhone's folder is suddenly completely empty (say, Ferry can't read it),
-  its deletions aren't passed on.
+  days in the hidden `.ferry` folder on each side. If the iPhone's folder is
+  suddenly completely empty (say, Ferry can't read it), its deletions aren't
+  passed on.
 - **Tidy root:** files never sit loose in the folder's root. Anything that lands
   there, on either side, is moved into **Photos & Videos**, **Documents**,
-  **Apps** or **Other** (`ferry.py --keep-root` turns this off).
+  **Apps** or **Other**.
 - **Progress and pausing:** every file shows in the app, synced or not, with a
-  progress bar per file, per folder and for the whole sync. Files and folders
-  can be paused and resume where they stopped.
-- **When it syncs:** when you open the app or tap **Sync now**, and now and then
-  in the background. For a sync whenever you get home, make a Shortcuts
-  automation (Wi-Fi › your network) that opens `ferry://sync`.
-- Traffic is plain HTTP on the local network, so use it on networks you trust.
+  progress bar per file, per folder and for the whole sync, and the PC's panel
+  shows the same. Syncing can be paused on either side.
+- **When it syncs:** over Wi-Fi when you open the app or tap **Sync now**, and
+  now and then in the background (a Shortcuts automation that opens
+  `ferry://sync` makes it sync whenever you get home); over the cable whenever
+  it's plugged in.
+- Wi-Fi traffic is plain HTTP on the local network, so use it on networks you
+  trust.
 
 ## Development
 
 ```
-python -m unittest discover -s pc/tests   # PC tests
-cd ios && bash build.sh                   # unsigned build/Ferry.ipa (Linux, WSL or macOS)
+cd windows
+cargo test                     # the sync rules, server, cable (with a simulated iPhone)
+cargo build --release          # windows/target/release/Ferry.exe
+
+cd ios && bash build.sh        # unsigned build/Ferry.ipa (Linux, WSL or macOS), install with SideStore
 ```
 
-`ios/build.sh` uses [xtool](https://github.com/xtool-org/xtool); install the
-`.ipa` with SideStore.
+`ios/build.sh` uses [xtool](https://github.com/xtool-org/xtool).

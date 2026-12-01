@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ferry",
-  "version": "0.1.0",
-  "identifier": "dev.pctransfer.ferry",
+  "version": "0.2.0",
+  "identifier": "app.ferry.windows",
   "build": {
     "frontendDist": "ui"
   },
@@ -41,6 +41,9 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "Ferry",
+    "shortDescription": "Ferry",
+    "longDescription": "Keeps a folder on this PC and a folder on your iPhone the same, over Wi-Fi and the cable.",
     "icon": ["icons/icon.ico"]
   }
 }
