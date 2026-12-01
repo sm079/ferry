@@ -121,15 +121,6 @@ pub fn conflict_name(rel: &str, taken: &BTreeSet<String>) -> String {
         .unwrap()
 }
 
-/// "dir/a.txt" -> "dir/a 2.txt" and so on until the name isn't taken.
-pub fn free_name(rel: &str, taken: &BTreeSet<String>) -> String {
-    if !taken.contains(rel) {
-        return rel.to_string();
-    }
-    let (parent, stem, suffix) = split_name(rel);
-    (2..).map(|n| format!("{parent}{stem} {n}{suffix}")).find(|c| !taken.contains(c)).unwrap()
-}
-
 // ---------------------------------------------------------------------------- the plan
 
 /// Decides what moves where. Returns the actions and the new record of the last sync.
@@ -223,49 +214,6 @@ pub fn detect_moves(pc: &Files, phone: &Files, state: &Files) -> (Vec<(String, S
     let phone_new: Vec<String> =
         phone.keys().filter(|p| !state.contains_key(*p) && !pc.contains_key(*p)).cloned().collect();
     (match_moves(&pc_gone, &pc_new, state, pc), match_moves(&phone_gone, &phone_new, state, phone))
-}
-
-// ---------------------------------------------------------------------------- tidy root
-
-const PHOTOS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "tif", "tiff", "bmp", "dng", "raw", "cr2", "cr3", "nef", "arw",
-    "svg", "mov", "mp4", "m4v", "avi", "mkv", "webm", "3gp", "mts", "mp3", "m4a", "wav", "aac", "flac", "aiff", "ogg",
-];
-const DOCUMENTS: &[&str] = &[
-    "pdf", "txt", "md", "rtf", "doc", "docx", "pages", "numbers", "key", "xls", "xlsx", "csv", "ppt", "pptx", "epub",
-    "json", "xml", "html", "htm", "log", "odt", "ods", "odp",
-];
-const APPS: &[&str] = &["ipa", "apk", "exe", "msi", "dmg", "appx", "msix"];
-
-/// The folder a loose file of this name belongs in.
-pub fn tidy_folder(name: &str) -> &'static str {
-    let (_, _, suffix) = split_name(name);
-    let ext = suffix.trim_start_matches('.').to_lowercase();
-    if PHOTOS.contains(&ext.as_str()) {
-        "Photos & Videos"
-    } else if DOCUMENTS.contains(&ext.as_str()) {
-        "Documents"
-    } else if APPS.contains(&ext.as_str()) {
-        "Apps"
-    } else {
-        "Other"
-    }
-}
-
-/// Moves that put every file sitting directly in the root into its type folder.
-pub fn tidy_moves(pc: &Files, phone: &Files) -> Vec<(String, String)> {
-    let mut taken: BTreeSet<String> = pc.keys().chain(phone.keys()).cloned().collect();
-    let all: BTreeSet<&String> = pc.keys().chain(phone.keys()).collect();
-    let mut moves = Vec::new();
-    for rel in all {
-        if rel.contains('/') {
-            continue;
-        }
-        let target = free_name(&format!("{}/{}", tidy_folder(rel), rel), &taken);
-        taken.insert(target.clone());
-        moves.push((rel.clone(), target));
-    }
-    moves
 }
 
 // ---------------------------------------------------------------------------- summaries
@@ -442,20 +390,6 @@ mod tests {
         assert_eq!(on_pc, vec![pair("a.txt", "x/a.txt")]);
         let (on_pc, _) = detect_moves(&files(&[("x/c.txt", f), ("x/d.txt", f)]), &state, &state);
         assert!(on_pc.is_empty());
-    }
-
-    #[test]
-    fn loose_files_go_to_their_type_folder() {
-        let moves = tidy_moves(
-            &files(&[("IMG_1.HEIC", (1, S)), ("Docs/x.pdf", (1, S))]),
-            &files(&[("a.ipa", (1, S)), ("m.ckpt", (1, S))]),
-        );
-        assert_eq!(
-            moves,
-            vec![pair("IMG_1.HEIC", "Photos & Videos/IMG_1.HEIC"), pair("a.ipa", "Apps/a.ipa"), pair("m.ckpt", "Other/m.ckpt")]
-        );
-        let moves = tidy_moves(&files(&[("notes.txt", (1, S)), ("Documents/notes.txt", (2, S))]), &Files::new());
-        assert_eq!(moves, vec![pair("notes.txt", "Documents/notes 2.txt")]);
     }
 
     #[test]

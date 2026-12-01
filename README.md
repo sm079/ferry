@@ -66,9 +66,9 @@ it; only one of the two runs at a time.
   days in the hidden `.ferry` folder on each side. If the iPhone's folder is
   suddenly completely empty (say, Ferry can't read it), its deletions aren't
   passed on.
-- **Tidy root:** files never sit loose in the folder's root. Anything that lands
-  there, on either side, is moved into **Photos & Videos**, **Documents**,
-  **Apps** or **Other**.
+- **Your folders, your way:** files stay wherever you put them. Ferry never
+  sorts or moves anything on its own; it only repeats your moves on the other
+  side.
 - **Progress and pausing:** every file shows in the app, synced or not, with a
   progress bar per file, per folder and for the whole sync, and the PC's panel
   shows the same. Syncing can be paused on either side.
