@@ -1,10 +1,19 @@
 import QuickLookThumbnailing
 import SwiftUI
 
+extension Color {
+    /// Ferry's accent: the deep ocean blue from the app icon, lifted a little in dark mode.
+    static let ferry = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.24, green: 0.55, blue: 1.0, alpha: 1)    // #3D8CFF
+            : UIColor(red: 0.0, green: 0.38, blue: 0.94, alpha: 1)    // #0061F0
+    })
+}
+
 extension FileKind {
     var color: Color {
         switch self {
-        case .folder: .blue
+        case .folder: .ferry
         case .photo: .pink
         case .video: .orange
         case .document: .indigo
@@ -16,7 +25,7 @@ extension FileKind {
 }
 
 extension Direction {
-    var color: Color { self == .down ? .blue : .green }
+    var color: Color { self == .down ? .ferry : .green }
     var arrow: String { self == .down ? "↓" : "↑" }
 }
 
@@ -42,7 +51,7 @@ struct SyncBadge: View {
     private var color: Color {
         switch label {
         case .toPC: .green
-        case .toPhone: .blue
+        case .toPhone: .ferry
         case .updated: .orange
         case .conflict: .red
         case .moved: .purple
@@ -314,7 +323,7 @@ struct TotalCard: View {
                     if paused {
                         Rectangle().fill(.gray).frame(width: geo.size.width * Double(t.done) / total)
                     } else {
-                        Rectangle().fill(.blue).frame(width: geo.size.width * Double(t.downDone) / total)
+                        Rectangle().fill(Color.ferry).frame(width: geo.size.width * Double(t.downDone) / total)
                         Rectangle().fill(.green).frame(width: geo.size.width * Double(t.upDone) / total)
                     }
                     Spacer(minLength: 0)
@@ -341,7 +350,7 @@ struct TotalCard: View {
 
             if !paused && t.downBytes > 0 && t.upBytes > 0 {
                 HStack(spacing: 14) {
-                    legend(.blue, "↓ \(Format.size(t.downDone)) of \(Format.size(t.downBytes))")
+                    legend(.ferry, "↓ \(Format.size(t.downDone)) of \(Format.size(t.downBytes))")
                     legend(.green, "↑ \(Format.size(t.upDone)) of \(Format.size(t.upBytes))")
                 }
                 .padding(.top, 8)

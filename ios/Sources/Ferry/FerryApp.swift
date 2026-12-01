@@ -12,6 +12,7 @@ struct FerryApp: App {
                     .navigationDestination(for: String.self) { FolderView(path: $0) }
             }
             .environment(model)
+            .tint(Color.ferry)
             // ferry://sync, for Shortcuts automations
             .onOpenURL { url in
                 if url.host() == "sync" { Task { await model.sync() } }

@@ -270,7 +270,7 @@ struct FolderView: View {
             let selected = selection.contains(item.id)
             Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                 .font(.title3)
-                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .foregroundStyle(selected ? Color.ferry : Color.secondary)
                 .opacity(item.isRemote ? 0.3 : 1)
                 .accessibilityHidden(true)
         }
@@ -330,7 +330,7 @@ struct FolderView: View {
                     if selecting {
                         Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                             .font(.title3)
-                            .foregroundStyle(selected ? Color.accentColor : .white)
+                            .foregroundStyle(selected ? Color.ferry : .white)
                             .shadow(radius: 2)
                             .padding(6)
                     } else if let label = isUnresolved(item) ? SyncLabel.conflict : model.recentActivity(for: item.rel)?.label {
@@ -590,7 +590,7 @@ struct FilterChip: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .foregroundStyle(selected ? Color.white : Color.primary)
-                .background(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color(.secondarySystemGroupedBackground)),
+                .background(selected ? AnyShapeStyle(Color.ferry) : AnyShapeStyle(Color(.secondarySystemGroupedBackground)),
                             in: Capsule())
         }
         .buttonStyle(.plain)
