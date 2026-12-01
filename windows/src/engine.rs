@@ -7,16 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mdns_sd::{ServiceDaemon, ServiceInfo};
 use serde_json::{json, Value};
 
+use crate::announce::Announcer;
 use crate::devices::{Devices, Pairing};
 use crate::hub::Hub;
 use crate::server::{Shared, WifiServer, DEFAULT_PORT, PROTOCOL_VERSION, WIFI_IDLE_SECONDS};
 use crate::store::Folder;
 use crate::{cable, notify, util};
-
-const SERVICE_TYPE: &str = "_ferry._tcp.local.";
 
 #[derive(Clone, PartialEq)]
 enum Phase {
@@ -27,7 +25,7 @@ enum Phase {
 
 struct Running {
     server: WifiServer,
-    mdns: Option<ServiceDaemon>,
+    announcer: Option<Announcer>,
     stop: Arc<AtomicBool>,
 }
 
@@ -114,12 +112,12 @@ impl Engine {
                 return;
             }
         };
-        let mdns = advertise(&self.pc_name, server.port);
+        let announcer = Announcer::start(&self.pc_name, server.port, PROTOCOL_VERSION);
         let stop = Arc::new(AtomicBool::new(false));
         let (hub, flag) = (self.hub.clone(), stop.clone());
         thread::spawn(move || cable::watch(folder, hub, true, flag));
         log::info!("syncing {} as {:?}", root.display(), self.pc_name);
-        *running = Some(Running { server, mdns, stop });
+        *running = Some(Running { server, announcer, stop });
         self.set_phase(Phase::Running);
     }
 
@@ -127,8 +125,8 @@ impl Engine {
         if let Some(r) = self.running.lock().unwrap().take() {
             r.stop.store(true, Ordering::Relaxed);
             r.server.stop();
-            if let Some(m) = r.mdns {
-                let _ = m.shutdown();
+            if let Some(a) = r.announcer {
+                a.stop();
             }
         }
         self.hub.set_cable("none", None, None);
@@ -163,27 +161,6 @@ impl Engine {
                 v["server"] = json!("running");
                 v
             }
-        }
-    }
-}
-
-/// Announces the server on the local network (_ferry._tcp), so the app finds the PC by itself.
-fn advertise(name: &str, port: u16) -> Option<ServiceDaemon> {
-    let result = (|| -> Result<ServiceDaemon, mdns_sd::Error> {
-        let daemon = ServiceDaemon::new()?;
-        let instance: String = name.chars().take(63).collect();
-        let host = format!("{}.local.", instance.replace(' ', "-"));
-        let version = PROTOCOL_VERSION.to_string();
-        let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", port, &[("version", version.as_str())][..])?
-            .enable_addr_auto();
-        daemon.register(info)?;
-        Ok(daemon)
-    })();
-    match result {
-        Ok(d) => Some(d),
-        Err(e) => {
-            log::warn!("couldn't announce Ferry on the network ({e}); the app will need the PC's address typed in");
-            None
         }
     }
 }
