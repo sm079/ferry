@@ -19,6 +19,10 @@ at the last sync:
 A file that gets replaced on the PC is moved to the hidden ".replaced" folder
 first and kept for 30 days.
 
+Transfers can be paused and resumed: downloads honour "Range: bytes=N-", and
+uploads arrive in chunks (X-Offset / X-Total-Size) collected in the hidden
+".partial" folder until the file is complete.
+
 Only paired phones can use the server: the app asks to pair, the PC shows a
 6-digit code in a notification, and the app trades that code for a token.
 
@@ -31,6 +35,7 @@ import ctypes
 import hashlib
 import hmac
 import json
+import re
 import logging
 import os
 import secrets
@@ -53,6 +58,8 @@ DEFAULT_PORT = 8765
 PROTOCOL_VERSION = 1
 DEVICES_FILE = HERE / "wifi-devices.json"
 REPLACED_DIR = ".replaced"
+PARTIAL_DIR = ".partial"
+KEEP_PARTIAL = timedelta(days=7)
 KEEP_REPLACED = timedelta(days=30)
 MTIME_SLACK_NS = 2 * 10**9
 PAIR_CODE_SECONDS = 120
@@ -222,6 +229,7 @@ class Folder:
     def __init__(self, root: Path):
         self.root = root
         self.lock = threading.RLock()
+        self._part_locks = {}
         root.mkdir(parents=True, exist_ok=True)
 
     def state_file(self, device_id):
@@ -259,7 +267,29 @@ class Folder:
             dest = dest.with_name(f"{dest.stem}-{secrets.token_hex(3)}{dest.suffix}")
         os.replace(src, dest)
 
+    def partial_path(self, device_id, rel, size, mtime):
+        """Where the chunks of one upload (this file, this version, this phone) collect."""
+        key = _hash(f"{device_id}|{rel}|{size}|{mtime}")[:24]
+        return self.root / PARTIAL_DIR / key
+
+    def part_lock(self, part: Path):
+        with self.lock:
+            return self._part_locks.setdefault(part.name, threading.Lock())
+
+    def purge_partials(self, now=None):
+        base = self.root / PARTIAL_DIR
+        if not base.is_dir():
+            return
+        cutoff = ((now or datetime.now()) - KEEP_PARTIAL).timestamp()
+        for entry in base.iterdir():
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                pass
+
     def purge_replaced(self, now=None):
+        self.purge_partials(now)
         base = self.root / REPLACED_DIR
         if not base.is_dir():
             return
@@ -361,6 +391,13 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(HTTPStatus.UNAUTHORIZED, "not paired")
         return who
 
+    def _query_int(self, name):
+        values = parse_qs(urlparse(self.path).query).get(name)
+        try:
+            return int(values[0])
+        except (TypeError, ValueError, IndexError):
+            raise HttpError(HTTPStatus.BAD_REQUEST, f"missing {name}")
+
     def _query_path(self):
         values = parse_qs(urlparse(self.path).query).get("path")
         try:
@@ -389,7 +426,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_GET(self):
-        self._dispatch({"/api/info": self.info, "/api/file": self.get_file})
+        self._dispatch({"/api/info": self.info, "/api/file": self.get_file,
+                        "/api/upload": self.upload_status})
 
     def do_POST(self):
         self._dispatch({
@@ -460,43 +498,84 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(HTTPStatus.NOT_FOUND, "no such file")
         with f:
             st = os.fstat(f.fileno())
-            self.send_response(HTTPStatus.OK)
+            size, start = st.st_size, 0
+            m = re.fullmatch(r"bytes=(\d+)-", (self.headers.get("Range") or "").strip())
+            if m:
+                start = int(m.group(1))
+                if start >= size and size > 0:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("X-Mtime-Ns", str(st.st_mtime_ns))
+                    self.end_headers()
+                    return
+            if start:
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+                f.seek(start)
+            else:
+                self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(st.st_size))
+            self.send_header("Content-Length", str(size - start))
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Mtime-Ns", str(st.st_mtime_ns))
             self.end_headers()
             shutil.copyfileobj(f, self.wfile, CHUNK)
 
+    def upload_status(self):
+        """How much of an upload the PC already has, so a paused upload can carry on."""
+        device_id, _ = self._auth()
+        rel = self._query_path()
+        part = self.server.folder.partial_path(device_id, rel, self._query_int("size"),
+                                               self._query_int("mtime"))
+        try:
+            offset = part.stat().st_size
+        except OSError:
+            offset = 0
+        self._send_json({"offset": offset})
+
     def put_file(self):
+        """Receive a whole file, or one chunk of it (X-Offset, X-Total-Size)."""
         device_id, _ = self._auth()
         rel = self._query_path()
         try:
             mtime = int(self.headers.get("X-Mtime-Ns", ""))
             length = int(self.headers.get("Content-Length", ""))
+            total = int(self.headers.get("X-Total-Size") or length)
+            offset = int(self.headers.get("X-Offset") or 0)
         except ValueError:
             raise HttpError(HTTPStatus.BAD_REQUEST, "missing X-Mtime-Ns or Content-Length")
+        if offset < 0 or length < 0 or offset + length > total:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "chunk doesn't fit the file")
         folder = self.server.folder
         dest = folder.path(rel)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f"{dest.name}.{secrets.token_hex(4)}.part")
-        try:
+        part = folder.partial_path(device_id, rel, total, mtime)
+        part.parent.mkdir(parents=True, exist_ok=True)
+        with folder.part_lock(part):
+            have = part.stat().st_size if part.exists() else 0
+            if have != offset:
+                self.close_connection = True
+                self._send_json({"error": "offset mismatch", "offset": have}, HTTPStatus.CONFLICT)
+                return
             remaining = length
-            with open(tmp, "wb") as out:
+            with open(part, "ab") as out:
                 while remaining:
                     chunk = self.rfile.read(min(CHUNK, remaining))
                     if not chunk:
                         raise ConnectionError("upload cut short")
                     out.write(chunk)
                     remaining -= len(chunk)
-            os.utime(tmp, ns=(mtime, mtime))
-            with folder.lock:
-                folder.set_aside(rel)
-                os.replace(tmp, dest)
-                folder.update_state(device_id, {rel: (length, mtime)})
-        finally:
-            tmp.unlink(missing_ok=True)
-        log.info("<- %s", rel)
-        self._send_json({"ok": True})
+            have = offset + length
+            complete = have == total
+            if complete:
+                os.utime(part, ns=(mtime, mtime))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with folder.lock:
+                    folder.set_aside(rel)
+                    os.replace(part, dest)
+                    folder.update_state(device_id, {rel: (total, mtime)})
+                log.info("<- %s", rel)
+        self._send_json({"ok": True, "offset": have, "complete": complete})
 
     def done(self):
         device_id, name = self._auth()

@@ -253,6 +253,60 @@ class ServerTests(unittest.TestCase):
         self.assertFalse((self.root / "dir" / "b.txt").exists())
         self.assertTrue(list((self.root / w.REPLACED_DIR).rglob("b.txt")))
 
+    def test_download_resumes_from_an_offset(self):
+        self.pair()
+        (self.root / "big.bin").write_bytes(b"0123456789")
+        resp, body = self.call("GET", "/api/file?path=big.bin", headers={"Range": "bytes=4-"})
+        self.assertEqual(resp.status, 206)
+        self.assertEqual(body, b"456789")
+        self.assertEqual(resp.headers["Content-Range"], "bytes 4-9/10")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.call("GET", "/api/file?path=big.bin", headers={"Range": "bytes=10-"})
+        self.assertEqual(ctx.exception.code, 416)
+
+    def put_chunk(self, rel, data, offset, total, mtime):
+        return self.call("PUT", "/api/file?path=" + rel, data=data, headers={
+            "X-Mtime-Ns": str(mtime), "X-Offset": str(offset), "X-Total-Size": str(total)})[1]
+
+    def upload_offset(self, rel, size, mtime):
+        return self.call("GET", f"/api/upload?path={rel}&size={size}&mtime={mtime}")[1]["offset"]
+
+    def test_upload_in_chunks_with_pause_and_resume(self):
+        self.pair()
+        data, mtime = b"abcdefghij", 9 * S
+        self.assertEqual(self.upload_offset("v.mov", 10, mtime), 0)
+        reply = self.put_chunk("v.mov", data[:4], 0, 10, mtime)
+        self.assertEqual((reply["offset"], reply["complete"]), (4, False))
+        self.assertFalse((self.root / "v.mov").exists())
+        self.assertEqual(w.scan(self.root), {})  # partial uploads aren't synced files
+        # paused; later the phone asks where to carry on
+        self.assertEqual(self.upload_offset("v.mov", 10, mtime), 4)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.put_chunk("v.mov", data[2:6], 2, 10, mtime)
+        self.assertEqual(ctx.exception.code, 409)
+        self.assertEqual(json.loads(ctx.exception.read())["offset"], 4)
+        reply = self.put_chunk("v.mov", data[4:], 4, 10, mtime)
+        self.assertTrue(reply["complete"])
+        self.assertEqual((self.root / "v.mov").read_bytes(), data)
+        self.assertEqual((self.root / "v.mov").stat().st_mtime_ns // S, 9)
+        self.assertEqual(list((self.root / w.PARTIAL_DIR).iterdir()), [])
+        # a newer version of the file starts its own upload
+        self.assertEqual(self.upload_offset("v.mov", 10, 10 * S), 0)
+
+    def test_empty_file_upload(self):
+        self.pair()
+        self.assertTrue(self.put_chunk("empty.txt", b"", 0, 0, S)["complete"])
+        self.assertEqual((self.root / "empty.txt").read_bytes(), b"")
+
+    def test_old_partials_are_purged(self):
+        part = self.server.folder.partial_path("dev-1", "x.bin", 5, S)
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"ab")
+        old = (datetime.now() - timedelta(days=8)).timestamp()
+        os.utime(part, (old, old))
+        self.server.folder.purge_replaced()
+        self.assertFalse(part.exists())
+
     def test_unsafe_paths_are_refused(self):
         self.pair()
         with self.assertRaises(urllib.error.HTTPError) as ctx:
