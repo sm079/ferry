@@ -28,11 +28,17 @@ final class AppModel {
     /// how long a badge like "To PC" stays before the file just shows as synced
     static let badgeLifetime: TimeInterval = 24 * 3600
 
-    let docs: URL
+    /// The synced folder (normally On My iPhone › Pages › Ferry); the app's own Documents until one is picked.
+    private(set) var docs: URL
+    private(set) var folderAccess: FolderAccess = .notChosen
     private let support: URL
     private let stateURL: URL
-    private let replacedURL: URL
-    private let partialURL: URL
+    /// Files kept for 30 days and unfinished downloads live in the synced folder's hidden .ferry,
+    /// next to the ones the PC's cable sync keeps there.
+    private var replacedURL: URL { docs.appendingPathComponent(".ferry/replaced", isDirectory: true) }
+    private var partialURL: URL { docs.appendingPathComponent(".ferry/partial", isDirectory: true) }
+    /// where they were before the folder moved out of the app
+    private var oldReplacedURL: URL { support.appendingPathComponent("Replaced", isDirectory: true) }
 
     private(set) var saved: SavedState
     private(set) var status: LinkStatus = .idle
@@ -65,20 +71,30 @@ final class AppModel {
     @ObservationIgnored private var runSummary: [String: Int] = [:]
     @ObservationIgnored private var runError: Error?
     @ObservationIgnored private var speedSamples: [(Date, Int64)] = []
+    /// the folder Ferry is holding access to (a security-scoped bookmark)
+    @ObservationIgnored private var accessing: URL?
 
     init() {
         let fm = FileManager.default
         docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         stateURL = support.appendingPathComponent("state.json")
-        replacedURL = support.appendingPathComponent("Replaced", isDirectory: true)
-        partialURL = support.appendingPathComponent("Partial", isDirectory: true)
         try? fm.createDirectory(at: support, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: partialURL, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
         saved = (try? JSONDecoder().decode(SavedState.self, from: Data(contentsOf: stateURL))) ?? SavedState()
+        // a reinstall finds its pairing in the Keychain, so it needn't pair again
+        if let kept = PairingKeychain.load() {
+            saved.deviceID = kept.deviceID
+            if saved.token == nil, let token = kept.token {
+                saved.token = token
+                saved.pcName = saved.pcName ?? kept.pcName
+            }
+        }
         save()
-        purgeReplaced()
+        storePairing()
+        // unfinished downloads from before the folder moved out of the app can't be resumed
+        try? fm.removeItem(at: support.appendingPathComponent("Partial", isDirectory: true))
+        purgeReplaced(in: oldReplacedURL)
+        openFolder()
     }
 
     var pcDisplayName: String {
@@ -97,6 +113,81 @@ final class AppModel {
         save()
     }
 
+    private func storePairing() {
+        PairingKeychain.save(.init(deviceID: saved.deviceID, token: saved.token, pcName: saved.pcName))
+    }
+
+    // MARK: - folder
+
+    /// How the synced folder is named in Settings.
+    var folderName: String { SyncFolder.displayName(docs) }
+
+    /// Opens the remembered folder, if one was picked, and keeps access to it while Ferry runs.
+    func openFolder() {
+        guard SyncFolder.isChosen else { folderAccess = .notChosen; return }
+        guard let url = SyncFolder.resolve() else { folderAccess = .unavailable; return }
+        if accessing?.standardizedFileURL != url.standardizedFileURL {
+            accessing?.stopAccessingSecurityScopedResource()
+            accessing = url.startAccessingSecurityScopedResource() ? url : nil
+        }
+        docs = url
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            folderAccess = .unavailable
+            return
+        }
+        if folderAccess != .ready {
+            try? FileManager.default.createDirectory(at: partialURL, withIntermediateDirectories: true)
+            purgeReplaced(in: replacedURL)
+            folderAccess = .ready
+            touched()
+        }
+    }
+
+    /// A folder from the folder picker: used at once if it looks like Pages › Ferry, otherwise
+    /// handed back so the user can be asked first.
+    func pickedFolder(_ url: URL) -> URL? {
+        guard SyncFolder.looksLikePages(url) else { return url }
+        chooseFolder(url)
+        return nil
+    }
+
+    /// Starts syncing a picked folder. Nothing is moved: the next sync compares it with the PC.
+    func chooseFolder(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            try SyncFolder.remember(url)
+        } catch {
+            alert = "Couldn't use that folder: \(error.localizedDescription)"
+            return
+        }
+        let previous = folderAccess == .notChosen ? nil : Self.standard(docs)
+        folderAccess = .unavailable  // so openFolder sets it up afresh
+        openFolder()
+        if previous != Self.standard(docs) { forgetFolderRecords() }
+        touched()
+        Task { await sync() }
+    }
+
+    /// Badges, pauses, conflicts and queued moves belong to the old folder.
+    private func forgetFolderRecords() {
+        for task in tasks.values { task.cancel() }
+        pending = [:]
+        pendingKnown = false
+        batch = [:]
+        batchDone = []
+        progress = [:]
+        priority = []
+        update {
+            $0.activity = [:]
+            $0.conflicts = [:]
+            $0.pendingOps = []
+            $0.paused = []
+            $0.pausedAll = false
+        }
+    }
+
     func setCustomPCName(_ name: String) { update { $0.customPCName = name.isEmpty ? nil : name } }
 
     func setManualAddress(_ address: String) {
@@ -111,6 +202,7 @@ final class AppModel {
             $0.pcName = nil
             $0.customPCName = nil
         }
+        storePairing()
         base = nil
         status = .idle
     }
@@ -393,7 +485,10 @@ final class AppModel {
 
     private func touched() { revision += 1 }
 
-    func reload() { touched() }
+    func reload() {
+        openFolder()
+        touched()
+    }
 
     // MARK: - connecting
 
@@ -423,7 +518,10 @@ final class AppModel {
         base = url
         if !info.paired {
             client.token = nil
-            if saved.token != nil { update { $0.token = nil } }
+            if saved.token != nil {
+                update { $0.token = nil }
+                storePairing()
+            }
             status = .notPaired(info.name)
             pairingRequest = info.name
             throw PCError.notPaired
@@ -449,6 +547,7 @@ final class AppModel {
             $0.token = paired.token
             $0.pcName = paired.name
         }
+        storePairing()
         pairingRequest = nil
         status = .found
     }
@@ -466,6 +565,8 @@ final class AppModel {
 
     func sync() async {
         guard !isSyncing else { wake(); return }
+        openFolder()
+        guard folderAccess == .ready else { return }
         isSyncing = true
         let task = UIApplication.shared.beginBackgroundTask(withName: "sync")
         defer {
@@ -521,7 +622,7 @@ final class AppModel {
     /// records the transfers as pending.
     private func refreshPlan(_ client: PCClient) async throws {
         let local = scanForSync()
-        let plan = try await client.plan(files: local)
+        let plan = try await client.plan(files: local, folderID: SyncFolder.id(of: docs))
         let fm = FileManager.default
         var next: [String: PendingTransfer] = [:]
         runSummary = [:]
@@ -886,7 +987,7 @@ final class AppModel {
         try fm.moveItem(at: url(for: rel), to: dest)
     }
 
-    private func purgeReplaced() {
+    private func purgeReplaced(in replacedURL: URL) {
         let fm = FileManager.default
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")

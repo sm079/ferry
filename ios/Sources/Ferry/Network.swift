@@ -233,8 +233,11 @@ struct PCClient {
         }
     }
 
-    func plan(files: [String: [Int64]]) async throws -> Plan {
-        try await json("/api/sync/plan", body: ["files": files], as: Plan.self, timeout: 120)
+    func plan(files: [String: [Int64]], folderID: String?) async throws -> Plan {
+        var body: [String: Any] = ["files": files]
+        // lets the PC keep one record of this folder for Wi-Fi and cable syncs
+        if let folderID { body["folder_id"] = folderID }
+        return try await json("/api/sync/plan", body: body, as: Plan.self, timeout: 120)
     }
 
     /// A request for the file from `offset` on (the rest of a paused download).

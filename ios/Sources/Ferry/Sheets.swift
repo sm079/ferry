@@ -265,6 +265,8 @@ struct SettingsView: View {
     @State private var showPairing = false
     @State private var copied = false
     @State private var confirmForget = false
+    @State private var pickingFolder = false
+    @State private var folderCandidate: URL?
 
     private var version: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
@@ -273,6 +275,15 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    LabeledContent("Synced folder", value: model.folderName)
+                    Button("Choose Another Folder…") { pickingFolder = true }
+                } header: {
+                    Text("Folder")
+                } footer: {
+                    Text("Files stay in this folder if you delete Ferry. Your PC also syncs it over the cable.")
+                }
+
                 Section {
                     TextField(model.saved.pcName ?? "PC", text: $name)
                         .onSubmit { model.setCustomPCName(name) }
@@ -316,7 +327,6 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("Files app", value: "On My iPhone › Ferry")
                     LabeledContent("Version", value: version)
                 } footer: {
                     Text("Needs the PC and iPhone on the same Wi-Fi. Deleted and replaced files are kept for 30 days.")
@@ -339,6 +349,10 @@ struct SettingsView: View {
                 Text("You'll need to pair again to sync. Files on both sides stay where they are.")
             }
             .sheet(isPresented: $showPairing) { PairingSheet() }
+            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+                if case let .success(url) = result { folderCandidate = model.pickedFolder(url) }
+            }
+            .folderChoiceAlert(candidate: $folderCandidate) { pickingFolder = true }
             .onAppear {
                 name = model.saved.customPCName ?? ""
                 address = model.saved.manualAddress ?? ""

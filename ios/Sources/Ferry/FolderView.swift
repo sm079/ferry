@@ -31,6 +31,9 @@ struct FolderView: View {
     @State private var showPhotos = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showImporter = false
+    /// the importer picks a folder to sync instead of files to add
+    @State private var pickingFolder = false
+    @State private var folderCandidate: URL?
 
     private var isRoot: Bool { path.isEmpty }
     private var folderName: String { (path as NSString).lastPathComponent }
@@ -60,9 +63,19 @@ struct FolderView: View {
                 photoItems = []
                 Task { await importPhotos(picked) }
             }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                if case let .success(urls) = result { model.importFiles(urls, into: path, securityScoped: true) }
+            // one importer for both: a view can only have one
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: pickingFolder ? [.folder] : [.item],
+                          allowsMultipleSelection: !pickingFolder) { result in
+                let forFolder = pickingFolder
+                pickingFolder = false
+                guard case let .success(urls) = result else { return }
+                if forFolder {
+                    if let url = urls.first { folderCandidate = model.pickedFolder(url) }
+                } else {
+                    model.importFiles(urls, into: path, securityScoped: true)
+                }
             }
+            .folderChoiceAlert(candidate: $folderCandidate) { chooseFolder() }
     }
 
     private var core: some View {
@@ -121,6 +134,11 @@ struct FolderView: View {
         selection.formIntersection(Set(loaded.map(\.id)))
     }
 
+    private func chooseFolder() {
+        pickingFolder = true
+        showImporter = true
+    }
+
     private func endSelection() {
         selecting = false
         selection = []
@@ -157,8 +175,14 @@ struct FolderView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 12) {
-            SyncCard {
-                if case .notPaired = model.status { showPairing = true } else { showSettings = true }
+            Group {
+                if model.folderAccess == .unavailable {
+                    LostFolderCard { chooseFolder() }
+                } else {
+                    SyncCard {
+                        if case .notPaired = model.status { showPairing = true } else { showSettings = true }
+                    }
+                }
             }
             .padding(.horizontal, 16)
             searchRow
@@ -575,7 +599,7 @@ struct FolderView: View {
 
                     Menu {
                         Button { showPhotos = true } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
-                        Button { showImporter = true } label: { Label("Files", systemImage: "folder") }
+                        Button { pickingFolder = false; showImporter = true } label: { Label("Files", systemImage: "folder") }
                         Button { model.paste(into: path) } label: { Label("Paste", systemImage: "doc.on.clipboard") }
                     } label: {
                         Image(systemName: "plus")

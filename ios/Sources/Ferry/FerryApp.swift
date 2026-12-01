@@ -7,8 +7,14 @@ struct FerryApp: App {
 
     var body: some Scene {
         WindowGroup {
-            NavigationStack {
-                FolderView()
+            Group {
+                if model.folderAccess == .notChosen {
+                    FolderSetupView()
+                } else {
+                    NavigationStack {
+                        FolderView()
+                    }
+                }
             }
             .environment(model)
             .tint(Color.ferry)
