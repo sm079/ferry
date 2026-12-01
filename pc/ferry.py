@@ -1,9 +1,17 @@
-"""Ferry: keep a PC folder identical to the Ferry iPhone app's folder over Wi-Fi.
+"""Ferry: keep a PC folder identical to a folder on the iPhone, over Wi-Fi or the cable.
 
-The PC runs a small HTTP server on the local network and announces it with
-Bonjour (_ferry._tcp), so the app finds it without typing an address. The
+The phone's folder is "Ferry" inside the Pages app (On My iPhone > Pages > Ferry),
+so it survives the Ferry app being deleted and the PC can reach it over USB.
+
+Wi-Fi: the PC runs a small HTTP server on the local network and announces it
+with Bonjour (_ferry._tcp), so the app finds it without typing an address. The
 phone starts every sync: it sends a list of its files, the PC answers with a
 plan, and the phone carries it out with plain uploads and downloads.
+
+Cable: while the iPhone is plugged in, the PC makes the same plan and carries
+out both sides itself through Apple's USB driver (see cable.py); the app
+doesn't need to be open, or even installed. Both ways share the same rules and
+the same record of the last sync, and only one runs at a time.
 
 Rules, per file (matched by relative path), against the version both sides had
 at the last sync:
@@ -42,6 +50,7 @@ Usage:
     python ferry.py FOLDER --install    run now and at every login
     python ferry.py --uninstall         stop it and remove from login
     python ferry.py FOLDER              run in this window
+    python ferry.py FOLDER --once       sync once over the cable and exit
 
 Pairings are kept in ferry-devices.json and activity in ferry.log, both next
 to this script.
@@ -88,6 +97,9 @@ MTIME_SLACK_NS = 2 * 10**9
 PAIR_CODE_SECONDS = 120
 PAIR_CODE_TRIES = 5
 CHUNK = 1 << 20
+# a Wi-Fi sync counts as running until this long after its last request
+WIFI_IDLE_SECONDS = 120
+BUSY_CABLE = "the iPhone is syncing over the cable right now; try again when it's done"
 
 log = logging.getLogger("wifi")
 
@@ -331,6 +343,19 @@ class Devices:
             _write_json(self.path, {"devices": self.data})
         return token
 
+    def set_folder(self, device_id, folder_id):
+        """Remember which phone folder this app syncs, so its state is shared with the cable."""
+        with self.lock:
+            info = self.data.get(device_id)
+            if info is not None and info.get("folder_id") != folder_id:
+                info["folder_id"] = folder_id
+                _write_json(self.path, {"devices": self.data})
+
+    def state_key(self, device_id):
+        """The phone folder's id once the app has reported it; older apps use their device id."""
+        with self.lock:
+            return (self.data.get(device_id) or {}).get("folder_id") or device_id
+
     def check(self, token):
         """Return (device_id, name) for a valid token, else None."""
         if not token:
@@ -362,6 +387,7 @@ class Folder:
         self.root = root
         self.lock = threading.RLock()
         self._part_locks = {}
+        self.busy = None  # ("wifi" or "cable", monotonic time it lapses)
         root.mkdir(parents=True, exist_ok=True)
         self._make_meta_dir()
 
@@ -383,6 +409,23 @@ class Folder:
             old = self.root / old_name
             if old.is_dir() and not (self.root / new).exists():
                 os.replace(old, self.root / new)
+
+    def claim(self, who, seconds):
+        """Mark a sync over `who` ("wifi" or "cable") as running for `seconds` more.
+
+        Returns False while the other one is running: only one syncs at a time.
+        """
+        with self.lock:
+            now = time.monotonic()
+            if self.busy and self.busy[0] != who and self.busy[1] > now:
+                return False
+            self.busy = (who, now + seconds)
+            return True
+
+    def release(self, who):
+        with self.lock:
+            if self.busy and self.busy[0] == who:
+                self.busy = None
 
     def state_file(self, device_id):
         return self.root / STATE_DIR / f"{_hash(device_id)[:12]}.json"
@@ -475,6 +518,72 @@ class Folder:
                 shutil.rmtree(entry, ignore_errors=True)
 
 
+def plan_sync(folder: Folder, key, phone, tidy=True):
+    """Plan a sync of the PC folder with the phone's files, doing the PC's part at once.
+
+    phone: {rel: (size, mtime_ns)}; key: whose sync state to use (the phone folder's id).
+    Tidies the root, repeats the phone's moves and deletions here and saves the
+    new state. Returns the actions left for the phone side, in order:
+      rename   path, to, prune     move the phone's copy (a move, a tidy or a conflict)
+      delete   path                delete the phone's copy
+      upload   path                phone -> PC (the PC records it when it arrives)
+      download path, size, mtime   PC -> phone (recorded once the phone confirms)
+    plus moved_on_pc / deleted_on_pc, which only report what the PC did.
+    """
+    moves = []
+    with folder.lock:
+        folder.purge_replaced()
+        pc, state = scan(folder.root), folder.load_state(key)
+        # keep the root free of loose files, on both sides
+        for old, new in (tidy_moves(pc, phone) if tidy else []):
+            if old in pc:
+                if not folder.move(old, new):
+                    continue
+                pc[new] = pc.pop(old)
+                log.info("tidied %s -> %s", old, new)
+            if old in phone:
+                phone[new] = phone.pop(old)
+                moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": False})
+            if old in state:
+                state[new] = state.pop(old)
+        moved_on_pc, moved_on_phone = detect_moves(pc, phone, state)
+        # repeat the phone's moves here
+        for old, new in moved_on_phone:
+            if folder.move(old, new):
+                state[new] = state.pop(old)
+                pc[new] = pc.pop(old)
+                moves.append({"op": "moved_on_pc", "path": old, "to": new, "label": "moved"})
+                log.info("moved %s -> %s (as on the phone)", old, new)
+        # and ask the phone to repeat the PC's
+        for old, new in moved_on_pc:
+            state[new] = state.pop(old)
+            phone[new] = phone.pop(old)
+            prune = not folder.path(old).parent.exists()
+            moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": prune})
+        actions, new_state = make_plan(pc, phone, state)
+        for action in actions:
+            if action["op"] == "delete_on_pc":
+                folder.set_aside(action["path"])
+                folder.prune_empty_parents(action["path"])
+                action["op"] = "deleted_on_pc"
+                log.info("deleted %s (as on the phone)", action["path"])
+        folder.save_state(key, new_state)
+    return moves + actions
+
+
+def summarize(actions, failed=0):
+    """Counts for the 'synced' notification, from a plan's actions."""
+    counts = {"to_phone": 0, "to_pc": 0, "updated": 0, "conflicts": 0, "moved": 0, "deleted": 0}
+    for a in actions:
+        label = a.get("label")
+        if label == "conflict":
+            counts["conflicts"] += a["op"] == "rename"
+        elif label in counts:
+            counts[label] += 1
+    counts["failed"] = failed
+    return counts
+
+
 # --------------------------------------------------------------------------- server
 
 class Pairing:
@@ -564,6 +673,14 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(HTTPStatus.UNAUTHORIZED, "not paired")
         return who
 
+    def _key(self, device_id):
+        return self.server.devices.state_key(device_id)
+
+    def _claim(self):
+        """Keep this Wi-Fi sync marked as running; refuse while the cable is syncing."""
+        if not self.server.folder.claim("wifi", WIFI_IDLE_SECONDS):
+            raise HttpError(HTTPStatus.SERVICE_UNAVAILABLE, BUSY_CABLE)
+
     def _query_int(self, name):
         values = parse_qs(urlparse(self.path).query).get(name)
         try:
@@ -649,55 +766,22 @@ class Handler(BaseHTTPRequestHandler):
         files = body.get("files")
         if not isinstance(files, dict):
             raise HttpError(HTTPStatus.BAD_REQUEST, "missing files")
+        folder_id = body.get("folder_id")
+        if isinstance(folder_id, str) and re.fullmatch(r"[0-9A-Za-z-]{8,64}", folder_id):
+            self.server.devices.set_folder(device_id, folder_id)
         phone, skipped = {}, []
         for rel, value in files.items():
             try:
                 phone[clean_rel(rel)] = (int(value[0]), int(value[1]))
             except (ValueError, TypeError, IndexError):
                 skipped.append(rel)
-        folder = self.server.folder
-        moves = []
-        with folder.lock:
-            folder.purge_replaced()
-            pc, state = scan(folder.root), folder.load_state(device_id)
-            # keep the root free of loose files, on both sides
-            for old, new in (tidy_moves(pc, phone) if self.server.tidy else []):
-                if old in pc:
-                    if not folder.move(old, new):
-                        continue
-                    pc[new] = pc.pop(old)
-                    log.info("tidied %s -> %s", old, new)
-                if old in phone:
-                    phone[new] = phone.pop(old)
-                    moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": False})
-                if old in state:
-                    state[new] = state.pop(old)
-            moved_on_pc, moved_on_phone = detect_moves(pc, phone, state)
-            # repeat the phone's moves here
-            for old, new in moved_on_phone:
-                if folder.move(old, new):
-                    state[new] = state.pop(old)
-                    pc[new] = pc.pop(old)
-                    moves.append({"op": "moved_on_pc", "path": old, "to": new, "label": "moved"})
-                    log.info("moved %s -> %s (as on the phone)", old, new)
-            # and ask the phone to repeat the PC's
-            for old, new in moved_on_pc:
-                state[new] = state.pop(old)
-                phone[new] = phone.pop(old)
-                prune = not folder.path(old).parent.exists()
-                moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": prune})
-            actions, new_state = make_plan(pc, phone, state)
-            for action in actions:
-                if action["op"] == "delete_on_pc":
-                    folder.set_aside(action["path"])
-                    folder.prune_empty_parents(action["path"])
-                    action["op"] = "deleted_on_pc"
-                    log.info("deleted %s (as on the phone)", action["path"])
-            folder.save_state(device_id, new_state)
-        self._send_json({"actions": moves + actions, "skipped": skipped})
+        self._claim()
+        actions = plan_sync(self.server.folder, self._key(device_id), phone, self.server.tidy)
+        self._send_json({"actions": actions, "skipped": skipped})
 
     def get_file(self):
         self._auth()
+        self._claim()
         p = self.server.folder.path(self._query_path())
         try:
             f = open(p, "rb")
@@ -754,6 +838,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(HTTPStatus.BAD_REQUEST, "missing X-Mtime-Ns or Content-Length")
         if offset < 0 or length < 0 or offset + length > total:
             raise HttpError(HTTPStatus.BAD_REQUEST, "chunk doesn't fit the file")
+        self._claim()
         folder = self.server.folder
         dest = folder.path(rel)
         part = folder.partial_path(device_id, rel, total, mtime)
@@ -780,7 +865,7 @@ class Handler(BaseHTTPRequestHandler):
                 with folder.lock:
                     folder.set_aside(rel)
                     os.replace(part, dest)
-                    folder.update_state(device_id, {rel: (total, mtime)})
+                    folder.update_state(self._key(device_id), {rel: (total, mtime)})
                 log.info("<- %s", rel)
         self._send_json({"ok": True, "offset": have, "complete": complete})
 
@@ -794,9 +879,10 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError, IndexError):
                 raise HttpError(HTTPStatus.BAD_REQUEST, "bad received entry")
         if changes:
-            self.server.folder.update_state(device_id, changes)
+            self.server.folder.update_state(self._key(device_id), changes)
             for rel in changes:
                 log.info("-> %s", rel)
+        self.server.folder.release("wifi")
         summary = body.get("summary") or {}
         self.server.on_synced(name, summary)
         self._send_json({"ok": True})
@@ -812,10 +898,11 @@ class Handler(BaseHTTPRequestHandler):
         with folder.lock:
             moved = folder.move(src_rel, dst_rel)
             if moved:
-                state = folder.load_state(device_id)
+                key = self._key(device_id)
+                state = folder.load_state(key)
                 if src_rel in state:
                     state[dst_rel] = state.pop(src_rel)
-                    folder.save_state(device_id, state)
+                    folder.save_state(key, state)
                 log.info("renamed %s -> %s", src_rel, dst_rel)
         self._send_json({"ok": True, "moved": moved})
 
@@ -829,7 +916,7 @@ class Handler(BaseHTTPRequestHandler):
         folder = self.server.folder
         with folder.lock:
             folder.set_aside(rel)
-            folder.update_state(device_id, {rel: None})
+            folder.update_state(self._key(device_id), {rel: None})
         log.info("set aside %s", rel)
         self._send_json({"ok": True})
 
@@ -876,7 +963,8 @@ def pc_name():
     return os.environ.get("COMPUTERNAME") or socket.gethostname() or "PC"
 
 
-def default_on_synced(device, summary):
+def describe(summary):
+    """'2 to iPhone, 1 deleted' from a sync's counts; empty when nothing happened."""
     parts = []
     for key, label in (("to_phone", "to iPhone"), ("to_pc", "to PC"),
                        ("updated", "updated"), ("conflicts", "kept both"),
@@ -886,10 +974,20 @@ def default_on_synced(device, summary):
             parts.append(f"{n} {label}")
     if summary.get("failed"):
         parts.append(f"{summary['failed']} failed")
-    if parts:
-        text = ", ".join(parts)
+    return ", ".join(parts)
+
+
+def default_on_synced(device, summary):
+    text = describe(summary)
+    if text:
         log.info("synced with %s over Wi-Fi: %s", device, text)
         notify(f"{device} synced", text)
+
+
+def log_cable_sync(device, summary):
+    text = describe(summary)
+    if text:
+        log.info("synced with %s over the cable: %s", device, text)
 
 
 def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=True,
@@ -951,10 +1049,11 @@ def pythonw():
     return candidate if candidate.exists() else exe
 
 
-def install(folder: Path, keep_root=False):
+def install(folder: Path, keep_root=False, no_cable=False):
     if sys.platform != "win32":
         sys.exit("--install is only supported on Windows.")
-    args = f'"{HERE / "ferry.py"}" "{folder}"' + (" --keep-root" if keep_root else "")
+    extra = (["--keep-root"] if keep_root else []) + (["--no-cable"] if no_cable else [])
+    args = f'"{HERE / "ferry.py"}" "{folder}"' + "".join(f" {x}" for x in extra)
     esc = lambda s: str(s).replace("'", "''")
     result = _powershell(
         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{esc(SHORTCUT)}');"
@@ -965,10 +1064,10 @@ def install(folder: Path, keep_root=False):
         "$s.Save()")
     if result.returncode:
         sys.exit(f"Couldn't create the login item: {result.stderr.strip()}")
-    print(f"Installed: the Wi-Fi sync server starts at every login ({SHORTCUT}).")
+    print(f"Installed: Ferry starts at every login ({SHORTCUT}).")
     if stop_running():
         print("Replaced the copy that was already running.")
-    cmd = [str(pythonw()), str(HERE / "ferry.py"), str(folder)] + (["--keep-root"] if keep_root else [])
+    cmd = [str(pythonw()), str(HERE / "ferry.py"), str(folder)] + extra
     subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS, close_fds=True)
     print(f"Server started for {folder}. Log: {LOG_FILE}")
     print("If Windows asks, allow Python through the firewall on private networks.")
@@ -984,15 +1083,32 @@ def uninstall():
         print("Stopped the running server.")
 
 
+def sync_once(folder: Path, tidy=True):
+    """Sync once with the plugged-in iPhone over the cable."""
+    import apple_usb
+    import cable
+    devices = apple_usb.list_devices()
+    if not devices:
+        sys.exit("No iPhone connected by USB.")
+    result = cable.sync_device(Folder(folder), *devices[0], tidy=tidy)
+    if result is None:
+        sys.exit("A Wi-Fi sync is running; try again when it's done.")
+    name, summary = result
+    print(f"{name}: {describe(summary) or 'everything up to date'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("folder", nargs="?", help="PC folder to keep in sync with the app")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--keep-root", action="store_true",
                         help="leave loose files in the folder's root instead of sorting them into folders")
+    parser.add_argument("--no-cable", action="store_true",
+                        help="only sync over Wi-Fi, not when the iPhone is plugged in")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--install", action="store_true", help="run now and at every login")
     group.add_argument("--uninstall", action="store_true", help="stop and remove from login")
+    group.add_argument("--once", action="store_true", help="sync once over the cable and exit")
     args = parser.parse_args()
 
     if args.uninstall:
@@ -1001,19 +1117,25 @@ def main():
         parser.error("give the folder to sync, e.g. python ferry.py \"D:\\Ferry\"")
     folder = Path(args.folder).resolve()
     if args.install:
-        return install(folder, args.keep_root)
+        return install(folder, args.keep_root, args.no_cable)
 
     handlers = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
     if sys.stdout is not None:  # pythonw has no console
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s %(message)s")
+    if args.once:
+        return sync_once(folder, tidy=not args.keep_root)
     if not acquire_single_instance():
         log.info("another copy is already running; exiting")
         return
     server, ad = start(folder, args.port, tidy=not args.keep_root)
+    if not args.no_cable:
+        import cable
+        threading.Thread(target=cable.watch, name="cable", daemon=True,
+                         args=(server.folder, not args.keep_root, log_cable_sync)).start()
     if sys.stdout is not None:
-        print("Open Ferry on the iPhone (same Wi-Fi). Ctrl+C to stop.")
+        print("Open Ferry on the iPhone (same Wi-Fi), or plug it in. Ctrl+C to stop.")
     try:
         while True:
             time.sleep(3600)
@@ -1026,4 +1148,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("ferry", sys.modules["__main__"])  # so cable.py shares this module
     main()

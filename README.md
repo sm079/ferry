@@ -5,7 +5,9 @@ app syncs with the PC over your home Wi-Fi: no accounts, no cloud, no internet.
 
 ```
 pc/     the PC side: a small server (Python standard library only)
-  ferry.py        sync server, pairing, Bonjour, login item
+  ferry.py        sync rules, Wi-Fi server, pairing, Bonjour, login item
+  cable.py        sync over the USB cable
+  apple_usb.py    talks to the iPhone through Apple's USB driver
   winnotify.py    Windows notifications
   tests/          unit tests for the sync rules and the HTTP API
 ios/    the iPhone app (SwiftUI), built with xtool
@@ -25,6 +27,21 @@ itself; otherwise type the PC's address into the app's Settings.
 
 Pairings are stored in `pc/ferry-devices.json` and activity is logged to
 `pc/ferry.log`.
+
+## Over the cable
+
+While the iPhone is plugged in (and trusts the PC), the same server syncs the
+folder with **On My iPhone › Pages › Ferry** through Apple's own USB driver,
+and again every few seconds while it stays plugged in. It needs Apple's free
+Pages app on the iPhone and the Apple Devices app (or iTunes) on the PC; the
+Ferry app doesn't need to be open, or even installed. It follows the same
+rules as Wi-Fi and shares the record of the last sync with it; only one of the
+two runs at a time.
+
+```
+python pc/ferry.py "D:\Ferry" --once       # sync once over the cable and exit
+python pc/ferry.py "D:\Ferry" --no-cable   # Wi-Fi only
+```
 
 ## On the iPhone
 

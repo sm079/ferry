@@ -246,6 +246,27 @@ class ServerTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):
             self.call("POST", "/api/pair/confirm", {"device_id": "x", "code": code, "name": "x"})
 
+    def test_state_follows_the_phone_folder_id(self):
+        self.pair()
+        (self.root / "a.txt").write_bytes(b"x")
+        self.call("POST", "/api/sync/plan", {"files": {}, "folder_id": "FOLDER-1234"})
+        self.assertEqual(self.server.devices.state_key("dev-1"), "FOLDER-1234")
+        self.assertTrue(self.server.folder.state_file("FOLDER-1234").exists())
+        self.assertFalse(self.server.folder.state_file("dev-1").exists())
+
+    def test_wifi_waits_while_the_cable_syncs(self):
+        self.pair()
+        self.assertTrue(self.server.folder.claim("cable", 60))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.call("POST", "/api/sync/plan", {"files": {}})
+        self.assertEqual(ctx.exception.code, 503)
+        self.assertIn("cable", json.loads(ctx.exception.read())["error"])
+        self.server.folder.release("cable")
+        self.call("POST", "/api/sync/plan", {"files": {}})
+        self.assertFalse(self.server.folder.claim("cable", 60))  # Wi-Fi now holds it
+        self.call("POST", "/api/sync/done", {"received": []})
+        self.assertTrue(self.server.folder.claim("cable", 60))  # until it's done
+
     def test_full_sync_round_trip(self):
         self.pair()
         (self.root / "from-pc.txt").write_bytes(b"hello phone")
