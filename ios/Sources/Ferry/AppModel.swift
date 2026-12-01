@@ -341,6 +341,7 @@ final class AppModel {
         if pause {
             update { $0.paused.formUnion(paths) }
             for path in paths { tasks[path]?.cancel() }
+            mergePauses()
         } else {
             let inside = Set(paths)
             let others = pending.keys.filter { !inside.contains($0) }
@@ -571,6 +572,7 @@ final class AppModel {
         pending = next
         pendingKnown = true
         update { $0.paused = $0.paused.filter { next[$0] != nil } }
+        mergePauses()
         priority.removeAll { next[$0] == nil }
         cleanPartials(keeping: next)
         batch = next
@@ -676,6 +678,7 @@ final class AppModel {
         default: break
         }
         update { $0.activity[item.path] = Activity(label: item.label, date: .now) }
+        mergePauses()
         touched()
     }
 
@@ -779,8 +782,20 @@ final class AppModel {
         } else {
             update { $0.paused.insert(rel) }
             tasks[rel]?.cancel()
+            mergePauses()
         }
         touched()
+    }
+
+    /// Once every file left is paused one by one, treat it exactly like "Pause all", so the
+    /// screen shows the same paused card and "Resume all" however it got there.
+    private func mergePauses() {
+        guard !saved.pausedAll, !pending.isEmpty,
+              pending.keys.allSatisfy({ saved.paused.contains($0) }) else { return }
+        update {
+            $0.pausedAll = true
+            $0.paused.removeAll()
+        }
     }
 
     func pauseAll() {
