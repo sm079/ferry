@@ -64,7 +64,6 @@ struct FolderView: View {
             if gridView { grid } else { list }
         }
         .navigationTitle(title)
-        .searchable(text: $search, prompt: "Search files")
         .toolbar { toolbar }
         .safeAreaInset(edge: .bottom) { bottomBar }
         .refreshable { await model.sync() }
@@ -129,6 +128,7 @@ struct FolderView: View {
                     if case .notPaired = model.status { showPairing = true } else { showSettings = true }
                 }
             }
+            searchRow
             ScrollView(.horizontal, showsIndicators: false) {
                 GlassEffectContainer(spacing: 8) {
                     HStack(spacing: 8) {
@@ -143,6 +143,69 @@ struct FolderView: View {
             }
             .scrollClipDisabled()
         }
+    }
+
+    private var searchRow: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("Search files", text: $search)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                    if !search.isEmpty {
+                        Button { search = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .glassEffect(.regular.interactive(), in: .capsule)
+                sortMenu
+            }
+        }
+    }
+
+    private var sortMenu: some View {
+        Menu {
+            Section("Sort by") {
+                ForEach(SortKey.allCases) { key in
+                    Button {
+                        if sortKey == key { ascending.toggle() } else {
+                            sortKey = key
+                            ascending = key.defaultAscending
+                        }
+                    } label: {
+                        if sortKey == key {
+                            Label(key.title, systemImage: ascending ? "chevron.up" : "chevron.down")
+                        } else {
+                            Text(key.title)
+                        }
+                    }
+                }
+            }
+            Section {
+                Picker("View", selection: $gridView) {
+                    Label("List", systemImage: "list.bullet").tag(false)
+                    Label("Grid", systemImage: "square.grid.2x2").tag(true)
+                }
+                .pickerStyle(.inline)
+            }
+            Section {
+                Toggle(isOn: $foldersFirst) { Label("Folders first", systemImage: "folder") }
+            }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+                .font(.body.weight(.semibold))
+                .frame(width: 44, height: 44)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
     }
 
     private var countText: String {
@@ -167,14 +230,23 @@ struct FolderView: View {
 
     private var list: some View {
         List(selection: $selection) {
-            Section { } header: {
+            Section {
                 header
-                    .textCase(nil)
-                    .padding(.horizontal, -20)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 4, trailing: 0))
+                    .listRowSeparator(.hidden)
+                    .selectionDisabled()
             }
+            .listSectionSpacing(4)
             Section {
                 ForEach(items) { item in
                     row(item)
+                }
+                if items.isEmpty {
+                    emptyState
+                        .padding(.top, 24)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
             } header: {
                 listHeader
@@ -182,9 +254,6 @@ struct FolderView: View {
         }
         .listStyle(.insetGrouped)
         .environment(\.editMode, .constant(selecting ? .active : .inactive))
-        .overlay {
-            if items.isEmpty { emptyState }
-        }
     }
 
     @ViewBuilder
@@ -223,11 +292,9 @@ struct FolderView: View {
                         gridCell(item)
                     }
                 }
+                if items.isEmpty { emptyState.padding(.top, 24) }
             }
             .padding(.horizontal, 16)
-        }
-        .overlay {
-            if items.isEmpty { emptyState }
         }
     }
 
@@ -323,36 +390,6 @@ struct FolderView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
-            Menu {
-                Section("Sort by") {
-                    ForEach(SortKey.allCases) { key in
-                        Button {
-                            if sortKey == key { ascending.toggle() } else {
-                                sortKey = key
-                                ascending = key.defaultAscending
-                            }
-                        } label: {
-                            if sortKey == key {
-                                Label(key.title, systemImage: ascending ? "chevron.up" : "chevron.down")
-                            } else {
-                                Text(key.title)
-                            }
-                        }
-                    }
-                }
-                Section {
-                    Picker("View", selection: $gridView) {
-                        Label("List", systemImage: "list.bullet").tag(false)
-                        Label("Grid", systemImage: "square.grid.2x2").tag(true)
-                    }
-                    .pickerStyle(.inline)
-                }
-                Section {
-                    Toggle(isOn: $foldersFirst) { Label("Folders first", systemImage: "folder") }
-                }
-            } label: {
-                Label("Sort", systemImage: "arrow.up.arrow.down")
-            }
             if isRoot {
                 Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
             }
