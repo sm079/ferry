@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::announce::Announcer;
 use crate::devices::{Devices, Pairing};
 use crate::hub::Hub;
-use crate::server::{Shared, WifiServer, DEFAULT_PORT, PROTOCOL_VERSION, WIFI_IDLE_SECONDS};
+use crate::server::{Changes, Shared, WifiServer, DEFAULT_PORT, PROTOCOL_VERSION, WIFI_IDLE_SECONDS};
 use crate::store::Folder;
 use crate::{cable, notify, util};
 
@@ -99,7 +99,9 @@ impl Engine {
             }
         };
         self.hub.set_root(Some(root.clone()));
+        let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
+            changes: changes.clone(),
             folder: folder.clone(),
             devices: self.devices.clone(),
             pairing: self.pairing.clone(),
@@ -115,8 +117,8 @@ impl Engine {
         };
         let announcer = Announcer::start(&self.pc_name, server.port, PROTOCOL_VERSION);
         let stop = Arc::new(AtomicBool::new(false));
-        let (changes, pc_changes) = mpsc::channel();
-        let watcher = watch_folder(&root, changes);
+        let (to_cable, pc_changes) = mpsc::channel();
+        let watcher = watch_folder(&root, to_cable, changes);
         let (hub, flag, name) = (self.hub.clone(), stop.clone(), self.pc_name.clone());
         thread::spawn(move || cable::watch(folder, hub, name, pc_changes, flag));
         log::info!("syncing {} as {:?}", root.display(), self.pc_name);
@@ -168,9 +170,10 @@ impl Engine {
     }
 }
 
-/// Tells the cable sync when something in the PC folder changes, so it syncs at once instead of
-/// at its next check. Ferry's own files (.ferry) and unfinished copies (.part) don't count.
-fn watch_folder(root: &Path, changes: mpsc::Sender<()>) -> Option<::notify::RecommendedWatcher> {
+/// Tells the cable sync and any open app when something in the PC folder changes, so they sync
+/// at once instead of at their next check. Ferry's own files (.ferry) and unfinished copies
+/// (.part) don't count.
+fn watch_folder(root: &Path, to_cable: mpsc::Sender<()>, changes: Arc<Changes>) -> Option<::notify::RecommendedWatcher> {
     use ::notify::{RecursiveMode, Watcher};
     let ours = |p: &Path| {
         p.components().any(|c| c.as_os_str() == crate::store::META_DIR)
@@ -179,7 +182,8 @@ fn watch_folder(root: &Path, changes: mpsc::Sender<()>) -> Option<::notify::Reco
     let mut watcher = ::notify::recommended_watcher(move |event: ::notify::Result<::notify::Event>| {
         if let Ok(event) = event {
             if event.paths.iter().any(|p| !ours(p)) {
-                let _ = changes.send(());
+                let _ = to_cable.send(());
+                changes.bump();
             }
         }
     })

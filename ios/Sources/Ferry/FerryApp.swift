@@ -28,6 +28,7 @@ struct FerryApp: App {
             case .active:
                 model.reload()
                 model.watchCable()
+                model.watchPC()
                 Task { await model.sync() }
             case .background:
                 model.stopWatchingCable()

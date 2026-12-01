@@ -157,6 +157,8 @@ struct PCInfo: Decodable {
 }
 
 /// Talks to ferry.py on the PC.
+struct ChangesReply: Decodable { let version: UInt64 }
+
 struct PCClient {
     let base: URL
     var token: String?
@@ -250,6 +252,16 @@ struct PCClient {
     private struct UploadReply: Decodable { let offset: Int64; let complete: Bool? }
 
     /// How much of this upload the PC already has.
+    /// The PC folder's change counter: at once without `since`, otherwise once it differs from
+    /// `since` or after about `wait` seconds.
+    func changes(since: UInt64?, wait: Int = 25) async throws -> UInt64 {
+        var req = request("/api/changes", timeout: TimeInterval(wait + 15))
+        if let since { req.url = URL(string: req.url!.absoluteString + "?since=\(since)&wait=\(wait)") }
+        let (data, response) = try await Self.session.data(for: req)
+        try check(response, data)
+        return try JSONDecoder().decode(ChangesReply.self, from: data).version
+    }
+
     func uploadOffset(path: String, size: Int64, mtimeNs: Int64) async throws -> Int64 {
         var req = request("/api/upload", query: path, timeout: 30)
         req.url = URL(string: req.url!.absoluteString + "&size=\(size)&mtime=\(mtimeNs)")
