@@ -65,10 +65,18 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(w.conflict_name("README", set()), "README (iPhone)")
         self.assertEqual(w.conflict_name("x/b.tar.gz", set()), "x/b.tar (iPhone).gz")
 
-    def test_deleted_on_one_side_stays_deleted(self):
-        s = {"a": (1, S)}
-        self.assertEqual(w.make_plan({"a": (1, S)}, {}, s)[0], [])
-        self.assertEqual(w.make_plan({}, {"a": (1, S)}, s)[0], [])
+    def test_deleted_on_one_side_is_deleted_on_the_other(self):
+        s = {"a": (1, S), "b": (2, S)}
+        actions, state = w.make_plan({"a": (1, S), "b": (2, S)}, {"b": (2, S)}, s)
+        self.assertEqual(actions, [{"op": "delete_on_pc", "path": "a", "label": "deleted"}])
+        self.assertEqual(state, {"b": (2, S)})
+        actions, _ = w.make_plan({"b": (2, S)}, {"a": (1, S), "b": (2, S)}, s)
+        self.assertEqual(actions, [{"op": "delete", "path": "a", "label": "deleted"}])
+
+    def test_an_empty_side_deletes_nothing(self):
+        s = {"a": (1, S), "b": (2, S)}
+        self.assertEqual(w.make_plan({"a": (1, S), "b": (2, S)}, {}, s)[0], [])
+        self.assertEqual(w.make_plan({}, {"a": (1, S), "b": (2, S)}, s)[0], [])
 
     def test_deleted_on_one_side_but_changed_on_other_is_copied_again(self):
         s = {"a": (1, S)}
@@ -244,9 +252,19 @@ class ServerTests(unittest.TestCase):
         both = {"from-pc.txt": [11, pc_mtime], "sub/from-phone.txt": [9, 7 * S]}
         self.assertEqual(self.call("POST", "/api/sync/plan", {"files": both})[1]["actions"], [])
 
-        # deleted on the phone: stays on the PC and isn't sent back
-        only_pc = {"sub/from-phone.txt": [9, 7 * S]}
-        self.assertEqual(self.call("POST", "/api/sync/plan", {"files": only_pc})[1]["actions"], [])
+        # deleted on the phone: deleted on the PC too, kept aside for 30 days
+        only_one = {"sub/from-phone.txt": [9, 7 * S]}
+        actions = self.call("POST", "/api/sync/plan", {"files": only_one})[1]["actions"]
+        self.assertEqual(actions, [{"op": "deleted_on_pc", "path": "from-pc.txt", "label": "deleted"}])
+        self.assertFalse((self.root / "from-pc.txt").exists())
+        self.assertTrue(list((self.root / w.REPLACED_DIR).rglob("from-pc.txt")))
+        self.assertEqual(self.call("POST", "/api/sync/plan", {"files": only_one})[1]["actions"], [])
+
+        # deleted on the PC: the phone is asked to delete its copy
+        up.unlink()
+        (self.root / "keep.txt").write_bytes(b"k")  # the PC folder isn't empty
+        actions = self.call("POST", "/api/sync/plan", {"files": only_one})[1]["actions"]
+        self.assertIn({"op": "delete", "path": "sub/from-phone.txt", "label": "deleted"}, actions)
 
     def test_upload_over_existing_file_sets_old_copy_aside(self):
         self.pair()

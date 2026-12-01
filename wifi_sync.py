@@ -12,16 +12,19 @@ at the last sync:
   * changed on both (or differs, never synced) -> both kept; the iPhone's copy
                                                   is renamed "name (iPhone).ext"
   * on one side only, never synced             -> copied to the other side
-  * on one side only, synced before, unchanged -> deleted on the other side;
-                                                  left alone (never deleted)
-  * on one side only, synced before, changed   -> copied again
+  * on one side only, synced before, unchanged -> deleted on the other side,
+                                                  so deleted here too
+  * on one side only, synced before, changed   -> copied again (edits beat deletes)
+
+Deleted and replaced files aren't lost: they go to a hidden folder on that side
+for 30 days. If one side is completely empty, its deletions aren't passed on,
+so a missing or wiped folder can't empty the other side.
 
 Moves and renames are repeated on the other side: a synced file that vanished
 from one place while a file of the same size and modification time appeared
 elsewhere on the same side is treated as moved, not deleted and re-added.
 
-A file that gets replaced on the PC is moved to the hidden ".replaced" folder
-first and kept for 30 days.
+On the PC, replaced and deleted files go to the hidden ".replaced" folder.
 
 Transfers can be paused and resumed: downloads honour "Range: bytes=N-", and
 uploads arrive in chunks (X-Offset / X-Total-Size) collected in the hidden
@@ -146,10 +149,14 @@ def make_plan(pc, phone, state):
       upload   path              phone -> PC
       download path, size, mtime PC -> phone
       rename   path, to          phone renames its copy first (always followed by an upload of `to`)
-    and "label": to_pc | to_phone | updated | conflict.
+      delete   path              phone deletes its copy (deleted on the PC)
+      delete_on_pc path          the PC deletes its copy (deleted on the phone)
+    and "label": to_pc | to_phone | updated | conflict | deleted.
     """
     actions, new_state = [], dict(state)
     taken = set(pc) | set(phone)
+    # a side with no files at all is more likely missing than emptied on purpose
+    pc_can_delete, phone_can_delete = bool(pc) or not state, bool(phone) or not state
     for rel in sorted(set(pc) | set(phone) | set(state)):
         l, r, s = pc.get(rel), phone.get(rel), state.get(rel)
         if l and r:
@@ -172,9 +179,15 @@ def make_plan(pc, phone, state):
             if not same(l, s):
                 actions.append({"op": "download", "path": rel, "size": l[0], "mtime": l[1],
                                 "label": "to_phone"})
+            elif phone_can_delete:
+                actions.append({"op": "delete_on_pc", "path": rel, "label": "deleted"})
+                new_state.pop(rel, None)
         elif r:
             if not same(r, s):
                 actions.append({"op": "upload", "path": rel, "label": "to_pc"})
+            elif pc_can_delete:
+                actions.append({"op": "delete", "path": rel, "label": "deleted"})
+                new_state.pop(rel, None)
         else:
             new_state.pop(rel, None)
     return actions, new_state
@@ -311,14 +324,18 @@ class Folder:
             return False
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.replace(src, dst)
-        parent = src.parent
+        self.prune_empty_parents(src_rel)
+        return True
+
+    def prune_empty_parents(self, rel):
+        """Remove the folders above `rel` that are now empty."""
+        parent = self.path(rel).parent
         while parent != self.root:
             try:
                 parent.rmdir()  # only succeeds when empty
             except OSError:
                 break
             parent = parent.parent
-        return True
 
     def partial_path(self, device_id, rel, size, mtime):
         """Where the chunks of one upload (this file, this version, this phone) collect."""
@@ -555,6 +572,12 @@ class Handler(BaseHTTPRequestHandler):
                 prune = not folder.path(old).parent.exists()
                 moves.append({"op": "rename", "path": old, "to": new, "label": "moved", "prune": prune})
             actions, new_state = make_plan(pc, phone, state)
+            for action in actions:
+                if action["op"] == "delete_on_pc":
+                    folder.set_aside(action["path"])
+                    folder.prune_empty_parents(action["path"])
+                    action["op"] = "deleted_on_pc"
+                    log.info("deleted %s (as on the phone)", action["path"])
             folder.save_state(device_id, new_state)
         self._send_json({"actions": moves + actions, "skipped": skipped})
 
