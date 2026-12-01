@@ -27,8 +27,10 @@ struct FerryApp: App {
             switch phase {
             case .active:
                 model.reload()
+                model.watchCable()
                 Task { await model.sync() }
             case .background:
+                model.stopWatchingCable()
                 model.scheduleRefresh()
             default:
                 break
