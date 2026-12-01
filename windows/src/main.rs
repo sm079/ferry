@@ -7,6 +7,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod announce;
 mod cable;
 mod devices;
 mod engine;
