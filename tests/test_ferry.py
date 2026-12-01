@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import wifi_sync as w  # noqa: E402
+import ferry as w  # noqa: E402
 
 S = 10**9  # one second in ns
 
@@ -161,11 +161,13 @@ class FolderTests(unittest.TestCase):
     def test_internal_files_live_in_one_folder(self):
         # loose files from older versions are moved in
         (self.root / ".wifi-state-abc.json").write_text("{}")
+        (self.root / ".pctransfer" / "partial").mkdir(parents=True)
         (self.root / ".replaced" / "20260101-000000").mkdir(parents=True)
         folder = w.Folder(self.root)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [w.META_DIR])
         self.assertTrue((self.root / w.STATE_DIR / "abc.json").exists())
         self.assertTrue((self.root / w.REPLACED_DIR / "20260101-000000").is_dir())
+        self.assertTrue((self.root / w.PARTIAL_DIR).is_dir())  # from the folder's pre-rename name
         self.assertEqual(folder.state_file("x").parent, self.root / w.STATE_DIR)
 
     def test_purge_removes_only_old_replaced_folders(self):
@@ -414,7 +416,7 @@ class ServerTests(unittest.TestCase):
     def test_unsafe_paths_are_refused(self):
         self.pair()
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self.call("GET", "/api/file?path=../wifi_sync.py")
+            self.call("GET", "/api/file?path=../ferry.py")
         self.assertEqual(ctx.exception.code, 400)
         with self.assertRaises(urllib.error.HTTPError):
             self.call("PUT", "/api/file?path=.hidden", data=b"x", headers={"X-Mtime-Ns": "1"})

@@ -134,7 +134,7 @@ struct FileInfoSheet: View {
                     LabeledContent("Kind", value: item.isDirectory ? "Folder" : (item.url.pathExtension.uppercased() + " file"))
                     if !item.isDirectory { LabeledContent("Size", value: Format.size(item.size)) }
                     LabeledContent("Modified", value: item.modified.formatted(date: .abbreviated, time: .shortened))
-                    LabeledContent("Where", value: item.folder.isEmpty ? "PC Transfer" : "PC Transfer › " + item.folder.replacingOccurrences(of: "/", with: " › "))
+                    LabeledContent("Where", value: item.folder.isEmpty ? "Ferry" : "Ferry › " + item.folder.replacingOccurrences(of: "/", with: " › "))
                 }
                 if let activity = model.activity(for: item.rel) {
                     Section("Last sync") {
@@ -301,13 +301,13 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Text("PC Transfer syncs when you open it, when you pull down on the list, and now and then in the background.")
+                    Text("Ferry syncs when you open it, when you tap Sync now, and now and then in the background.")
                     Text("To sync whenever you get home: in the Shortcuts app, go to Automation › New Automation › Wi-Fi, choose your network and Run Immediately, then add the Open URLs action with this link:")
                     HStack {
-                        Text(verbatim: "pctransfer://sync").font(.body.monospaced())
+                        Text(verbatim: "ferry://sync").font(.body.monospaced())
                         Spacer()
                         Button(copied ? "Copied" : "Copy") {
-                            UIPasteboard.general.string = "pctransfer://sync"
+                            UIPasteboard.general.string = "ferry://sync"
                             copied = true
                         }
                     }
@@ -316,7 +316,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("Files app", value: "On My iPhone › PC Transfer")
+                    LabeledContent("Files app", value: "On My iPhone › Ferry")
                     LabeledContent("Version", value: version)
                 } footer: {
                     Text("Needs the PC and iPhone on the same Wi-Fi. Deleted and replaced files are kept for 30 days.")

@@ -1,7 +1,7 @@
-"""Sync a PC folder with the PC Transfer iPhone app over Wi-Fi.
+"""Ferry: keep a PC folder identical to the Ferry iPhone app's folder over Wi-Fi.
 
 The PC runs a small HTTP server on the local network and announces it with
-Bonjour (_pctransfer._tcp), so the app finds it without typing an address. The
+Bonjour (_ferry._tcp), so the app finds it without typing an address. The
 phone starts every sync: it sends a list of its files, the PC answers with a
 plan, and the phone carries it out with plain uploads and downloads.
 
@@ -25,7 +25,7 @@ from one place while a file of the same size and modification time appeared
 elsewhere on the same side is treated as moved, not deleted and re-added.
 
 Everything the server keeps for itself (sync state, replaced and deleted files,
-unfinished uploads) lives in one hidden ".pctransfer" folder in the root.
+unfinished uploads) lives in one hidden ".ferry" folder in the root.
 
 The root stays tidy: a file that lands directly in it, on either side, is moved
 into a folder for its type ("Photos & Videos", "Documents", "Apps" or "Other",
@@ -33,18 +33,18 @@ the same groups the app filters by). --keep-root turns this off.
 
 Transfers can be paused and resumed: downloads honour "Range: bytes=N-", and
 uploads arrive in chunks (X-Offset / X-Total-Size) collected in
-".pctransfer/partial" until the file is complete.
+".ferry/partial" until the file is complete.
 
 Only paired phones can use the server: the app asks to pair, the PC shows a
 6-digit code in a notification, and the app trades that code for a token.
 
 Usage:
-    python wifi_sync.py FOLDER --install    run now and at every login
-    python wifi_sync.py --uninstall         stop it and remove from login
-    python wifi_sync.py FOLDER              run in this window
+    python ferry.py FOLDER --install    run now and at every login
+    python ferry.py --uninstall         stop it and remove from login
+    python ferry.py FOLDER              run in this window
 
 This is separate from the cable sync (autostart.py): its own folder, login item
-and log (wifi-sync.log).
+and log (ferry.log).
 """
 
 import argparse
@@ -71,12 +71,14 @@ from urllib.parse import parse_qs, urlparse
 from winnotify import notify
 
 HERE = Path(__file__).resolve().parent
-SERVICE_TYPE = "_pctransfer._tcp"
+SERVICE_TYPE = "_ferry._tcp"
 DEFAULT_PORT = 8765
 PROTOCOL_VERSION = 1
-DEVICES_FILE = HERE / "wifi-devices.json"
+DEVICES_FILE = HERE / "ferry-devices.json"
+OLD_DEVICES_FILE = HERE / "wifi-devices.json"  # before the rename to Ferry
 # the server's own files, kept together in one hidden folder so the root stays clean
-META_DIR = ".pctransfer"
+META_DIR = ".ferry"
+OLD_META_DIRS = (".pctransfer",)  # before the rename to Ferry
 STATE_DIR = f"{META_DIR}/state"
 REPLACED_DIR = f"{META_DIR}/replaced"
 PARTIAL_DIR = f"{META_DIR}/partial"
@@ -315,6 +317,8 @@ class Devices:
     """Paired phones, stored as token hashes."""
 
     def __init__(self, path: Path):
+        if path == DEVICES_FILE and not path.exists() and OLD_DEVICES_FILE.exists():
+            os.replace(OLD_DEVICES_FILE, path)  # keep pairings from before the rename
         self.path = path
         self.lock = threading.Lock()
         self.data = _read_json(path, {}).get("devices", {})
@@ -339,6 +343,18 @@ class Devices:
         return None
 
 
+def _merge_into(src: Path, dst: Path):
+    """Move everything in src into dst (keeping what dst already has), then remove src."""
+    dst.mkdir(parents=True, exist_ok=True)
+    for child in src.iterdir():
+        target = dst / child.name
+        if child.is_dir() and target.is_dir():
+            _merge_into(child, target)
+        elif not target.exists():
+            os.replace(child, target)
+    shutil.rmtree(src, ignore_errors=True)
+
+
 class Folder:
     """The synced PC folder plus the per-phone sync state kept inside it."""
 
@@ -352,6 +368,9 @@ class Folder:
     def _make_meta_dir(self):
         """Create the hidden folder for the server's own files, moving in any older loose ones."""
         meta = self.root / META_DIR
+        for old in OLD_META_DIRS:
+            if (self.root / old).is_dir():
+                _merge_into(self.root / old, meta)
         (self.root / STATE_DIR).mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             ctypes.windll.kernel32.SetFileAttributesW(str(meta), 0x2)  # FILE_ATTRIBUTE_HIDDEN
@@ -390,7 +409,7 @@ class Folder:
         return self.root / clean_rel(rel)
 
     def set_aside(self, rel):
-        """Move an existing file into .pctransfer/replaced/<timestamp>/ so it can be recovered."""
+        """Move an existing file into .ferry/replaced/<timestamp>/ so it can be recovered."""
         src = self.path(rel)
         if not src.is_file():
             return
@@ -609,7 +628,7 @@ class Handler(BaseHTTPRequestHandler):
         code = self.server.pairing.new_code()
         phone = str(body.get("name") or "An iPhone")[:60]
         log.info("pairing requested by %s", phone)
-        notify("Pair with PC Transfer", f"{phone} wants to sync. Code: {code}")
+        notify("Pair with Ferry", f"{phone} wants to sync. Code: {code}")
         self._send_json({"ok": True})
 
     def pair_confirm(self):
@@ -887,7 +906,7 @@ def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=
         log.warning("port %d is busy; using another one", port)
         server = SyncServer(("0.0.0.0", 0), store, Devices(devices_file), name, on_synced, tidy)
     actual = server.server_address[1]
-    threading.Thread(target=server.serve_forever, name="wifi-sync", daemon=True).start()
+    threading.Thread(target=server.serve_forever, name="ferry", daemon=True).start()
     ad = Advertisement(name, actual) if advertise else None
     log.info("Wi-Fi sync listening on port %d as %r; sharing %s", actual, name, folder)
     return server, ad
@@ -895,8 +914,8 @@ def start(folder: Path, port=DEFAULT_PORT, devices_file=DEVICES_FILE, advertise=
 
 # --------------------------------------------------------------------------- login item
 
-APP_NAME = "PC Transfer Wi-Fi Sync"
-LOG_FILE = HERE / "wifi-sync.log"
+APP_NAME = "Ferry"
+LOG_FILE = HERE / "ferry.log"
 STARTUP_DIR = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup"
 SHORTCUT = STARTUP_DIR / f"{APP_NAME}.lnk"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -907,7 +926,7 @@ def acquire_single_instance():
     if sys.platform != "win32":
         return True
     kernel32 = ctypes.windll.kernel32
-    acquire_single_instance.handle = kernel32.CreateMutexW(None, False, "Local\\PCTransferWiFiSync")
+    acquire_single_instance.handle = kernel32.CreateMutexW(None, False, "Local\\FerrySync")
     return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
 
 
@@ -918,7 +937,7 @@ def _powershell(script):
 
 def stop_running():
     """End background copies of this server (not this process). Returns their process ids."""
-    script = str(HERE / "wifi_sync.py").replace("'", "''")
+    script = str(HERE / "ferry.py").replace("'", "''")
     out = _powershell(
         "Get-CimInstance Win32_Process -Filter \"Name='pythonw.exe' OR Name='python.exe'\" | "
         f"Where-Object {{ $_.CommandLine -like '*{script}*' -and $_.ProcessId -ne {os.getpid()} }} | "
@@ -935,7 +954,7 @@ def pythonw():
 def install(folder: Path, keep_root=False):
     if sys.platform != "win32":
         sys.exit("--install is only supported on Windows.")
-    args = f'"{HERE / "wifi_sync.py"}" "{folder}"' + (" --keep-root" if keep_root else "")
+    args = f'"{HERE / "ferry.py"}" "{folder}"' + (" --keep-root" if keep_root else "")
     esc = lambda s: str(s).replace("'", "''")
     result = _powershell(
         f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{esc(SHORTCUT)}');"
@@ -949,7 +968,7 @@ def install(folder: Path, keep_root=False):
     print(f"Installed: the Wi-Fi sync server starts at every login ({SHORTCUT}).")
     if stop_running():
         print("Replaced the copy that was already running.")
-    cmd = [str(pythonw()), str(HERE / "wifi_sync.py"), str(folder)] + (["--keep-root"] if keep_root else [])
+    cmd = [str(pythonw()), str(HERE / "ferry.py"), str(folder)] + (["--keep-root"] if keep_root else [])
     subprocess.Popen(cmd, cwd=HERE, creationflags=NO_WINDOW | subprocess.DETACHED_PROCESS, close_fds=True)
     print(f"Server started for {folder}. Log: {LOG_FILE}")
     print("If Windows asks, allow Python through the firewall on private networks.")
@@ -979,7 +998,7 @@ def main():
     if args.uninstall:
         return uninstall()
     if not args.folder:
-        parser.error("give the folder to sync, e.g. python wifi_sync.py \"D:\\PC Transfer\"")
+        parser.error("give the folder to sync, e.g. python ferry.py \"D:\\Ferry\"")
     folder = Path(args.folder).resolve()
     if args.install:
         return install(folder, args.keep_root)
@@ -994,7 +1013,7 @@ def main():
         return
     server, ad = start(folder, args.port, tidy=not args.keep_root)
     if sys.stdout is not None:
-        print("Open the PC Transfer app on the iPhone (same Wi-Fi). Ctrl+C to stop.")
+        print("Open Ferry on the iPhone (same Wi-Fi). Ctrl+C to stop.")
     try:
         while True:
             time.sleep(3600)

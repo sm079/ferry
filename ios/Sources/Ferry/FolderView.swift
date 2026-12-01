@@ -31,7 +31,7 @@ struct FolderView: View {
     @State private var showImporter = false
 
     private var isRoot: Bool { path.isEmpty }
-    private var title: String { isRoot ? "PC Transfer" : (path as NSString).lastPathComponent }
+    private var title: String { isRoot ? "Ferry" : (path as NSString).lastPathComponent }
 
     private var items: [FileItem] {
         let filtered = loaded.filter { item in
@@ -83,7 +83,7 @@ struct FolderView: View {
             Button("Rename") { if let item = renaming { model.rename(item, to: newName) } }
             Button("Cancel", role: .cancel) {}
         }
-        .alert("PC Transfer", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
+        .alert("Ferry", isPresented: Binding(get: { model.alert != nil }, set: { if !$0 { model.alert = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.alert ?? "")
@@ -374,7 +374,7 @@ struct FolderView: View {
                 ContentUnavailableView {
                     Label("No files yet", systemImage: "arrow.left.arrow.right")
                 } description: {
-                    Text("Files you put in the PC Transfer folder on your PC appear here. Tap + to send files to the PC.")
+                    Text("Files you put in the Ferry folder on your PC appear here. Tap + to send files to the PC.")
                 }
             }
         }

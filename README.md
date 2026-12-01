@@ -5,26 +5,26 @@ install on the phone, no accounts, and no internet. Python standard library only
 
 Three ways to use it:
 
-- **Wi-Fi sync with the iPhone app** (`wifi_sync.py` + `ios/`): the PC Transfer
+- **Ferry: Wi-Fi sync with the iPhone app** (`ferry.py` + `ios/`): the Ferry
   app syncs a folder with the PC over your home Wi-Fi. See below.
 - **Automatic cable sync** (`autostart.py`): plug in the phone and a folder
   syncs both ways. See below.
 - **Browser transfer** (`transfer.py`): a page you open in Safari, over the
   iPhone's USB Personal Hotspot (needs mobile data on to enable) or Wi-Fi.
 
-## Sync over Wi-Fi with the PC Transfer app
+## Ferry: sync over Wi-Fi with the iPhone app
 
-The iPhone app in `ios/` keeps its own **PC Transfer** folder (also shown in
-the Files app under **On My iPhone › PC Transfer**) identical to a folder on
+The Ferry iPhone app in `ios/` keeps its own folder (shown in the Files app
+under **On My iPhone › Ferry**) identical to a folder on
 the PC whenever both are on the same Wi-Fi.
 
 It is completely separate from the cable sync below: its own PC folder,
 login item and log. On the PC:
 
 ```
-python wifi_sync.py "D:\PC Transfer" --install   # serve that folder now and at every login
-python wifi_sync.py --uninstall                  # stop it and remove it from login
-python wifi_sync.py "D:\PC Transfer"             # or run it in this window
+python ferry.py "D:\Ferry" --install   # serve that folder now and at every login
+python ferry.py --uninstall           # stop it and remove it from login
+python ferry.py "D:\Ferry"             # or run it in this window
 ```
 
 The Wi-Fi network must be set to **Private** in Windows, and Python allowed
@@ -41,18 +41,18 @@ On the iPhone, open the app. The first time, it asks to pair: the PC shows a
   twice, with the iPhone's copy renamed `name (iPhone).ext` until you choose
   one in the app. If one side was edited and the other deleted, the edit wins.
 - **Nothing is lost by accident:** deleted and replaced files are kept for 30
-  days (in the hidden `.pctransfer` folder, which holds all the sync's own files), and a side that is suddenly completely
+  days (in the hidden `.ferry` folder, which holds all the sync's own files), and a side that is suddenly completely
   empty passes on no deletions.
 - **Tidy root:** files never sit loose in the folder's root. Anything that lands
   there, on either side, is moved into **Photos & Videos**, **Documents**,
-  **Apps** or **Other** (`wifi_sync.py --keep-root` turns this off).
+  **Apps** or **Other** (`ferry.py --keep-root` turns this off).
 - **Progress and pausing:** every file shows in the app, synced or not, with a
   progress bar per file and for the whole sync. Files can be paused one at a
   time or all at once, and resume where they stopped.
 - **When it syncs:** when you open the app, pull down on the list or tap
   **Sync now**, and now and then in the background. For a sync whenever you
   get home, make a Shortcuts automation (Wi-Fi › your network) that opens
-  `pctransfer://sync`.
+  `ferry://sync`.
 - **Building the app:** `ios/build.sh` builds an unsigned `.ipa` with
   [xtool](https://github.com/xtool-org/xtool); install it with SideStore.
 - Traffic is plain HTTP on the local network, so use it on networks you trust.

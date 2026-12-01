@@ -127,7 +127,7 @@ enum FileKind: String, CaseIterable {
     var sortOrder: Int { FileKind.allCases.firstIndex(of: self) ?? 0 }
 
     /// The folder a loose file of this kind goes in, so the root stays tidy
-    /// (the PC sorts files the same way; see tidy_folder in wifi_sync.py).
+    /// (the PC sorts files the same way; see tidy_folder in ferry.py).
     var tidyFolder: String {
         switch self {
         case .photo, .video: "Photos & Videos"

@@ -11,14 +11,14 @@ struct PCError: LocalizedError {
     static let notFound = PCError(kind: .notFound, message: "PC not found. Is it on the same Wi-Fi?")
     static let localNetworkDenied = PCError(
         kind: .localNetworkDenied,
-        message: "Local Network access is off. Turn it on in Settings › Apps › PC Transfer.")
+        message: "Local Network access is off. Turn it on in Settings › Apps › Ferry.")
 }
 
 // MARK: - Bonjour
 
 /// Finds the PC's sync service on the local network.
 enum Discovery {
-    static let serviceType = "_pctransfer._tcp"
+    static let serviceType = "_ferry._tcp"
 
     struct Found { let name: String; let endpoint: NWEndpoint }
 
@@ -156,7 +156,7 @@ struct PCInfo: Decodable {
     let paired: Bool
 }
 
-/// Talks to wifi_sync.py on the PC.
+/// Talks to ferry.py on the PC.
 struct PCClient {
     let base: URL
     var token: String?

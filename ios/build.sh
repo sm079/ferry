@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds the app into an unsigned build/PCTransfer.ipa, on Linux (or WSL) or macOS.
+# Builds the app into an unsigned build/Ferry.ipa, on Linux (or WSL) or macOS.
 # Needs xtool with its Darwin Swift SDK.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-out="$here/build/PCTransfer.ipa"
+out="$here/build/Ferry.ipa"
 mkdir -p "$here/build"
 rm -f "$out"
 cd "$here"

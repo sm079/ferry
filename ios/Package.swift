@@ -4,17 +4,17 @@ import PackageDescription
 
 // The iPhone app as a Swift package, built into an unsigned .ipa with xtool (see build.sh).
 let package = Package(
-    name: "PCTransfer",
+    name: "Ferry",
     platforms: [
         // Liquid Glass
         .iOS("26.0"),
     ],
     products: [
         // xtool builds the app from the package's one library product
-        .library(name: "PCTransfer", targets: ["PCTransfer"]),
+        .library(name: "Ferry", targets: ["Ferry"]),
     ],
     targets: [
-        .target(name: "PCTransfer"),
+        .target(name: "Ferry"),
     ],
     swiftLanguageModes: [.v5]
 )

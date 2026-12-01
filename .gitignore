@@ -2,5 +2,7 @@ share/
 __pycache__/
 *.part
 autostart.log
+ferry-devices.json
+ferry.log
 wifi-devices.json
 wifi-sync.log

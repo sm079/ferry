@@ -1,7 +1,7 @@
 import SwiftUI
 
 @main
-struct PCTransferApp: App {
+struct FerryApp: App {
     @State private var model = AppModel()
     @Environment(\.scenePhase) private var phase
 
@@ -12,7 +12,7 @@ struct PCTransferApp: App {
                     .navigationDestination(for: String.self) { FolderView(path: $0) }
             }
             .environment(model)
-            // pctransfer://sync, for Shortcuts automations
+            // ferry://sync, for Shortcuts automations
             .onOpenURL { url in
                 if url.host() == "sync" { Task { await model.sync() } }
             }
