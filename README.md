@@ -3,6 +3,10 @@
 Keep a folder on a Windows PC and a folder on an iPhone identical, over your
 home Wi-Fi or the USB cable. No accounts, no cloud, no internet.
 
+<p align="center">
+  <img src="docs/screenshots.png" alt="The iPhone app's setup screen, the app syncing a folder from the PC, and the PC's tray panel">
+</p>
+
 ```
 windows/  Ferry.exe: the sync and its tray app (Rust, Tauri)
   src/rules.rs     the sync rules: what moves where, moves, conflicts, tidy root
@@ -72,8 +76,9 @@ it; only one of the two runs at a time.
 - **Progress and pausing:** every file shows in the app, synced or not, with a
   progress bar per file, per folder and for the whole sync, and the PC's panel
   shows the same. Syncing can be paused on either side.
-- **When it syncs:** over Wi-Fi when you open the app or tap **Sync now**, and
-  now and then in the background (a Shortcuts automation that opens
+- **When it syncs:** over Wi-Fi when you open the app or tap **Sync now**,
+  within a couple of seconds of a change on either side while the app is open,
+  and now and then in the background (a Shortcuts automation that opens
   `ferry://sync` makes it sync whenever you get home); over the cable whenever
   it's plugged in.
 - Wi-Fi traffic is plain HTTP on the local network, so use it on networks you
