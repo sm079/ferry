@@ -341,7 +341,7 @@ struct FolderView: View {
     // MARK: - list and grid
 
     private var list: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header
                 if !isRoot { pathBar }
@@ -421,7 +421,7 @@ struct FolderView: View {
     }
 
     private var grid: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 0) {
                 header
                 if !isRoot { pathBar }
