@@ -65,51 +65,99 @@ struct ConflictSheet: View {
     }
 }
 
-// MARK: - move
+// MARK: - move and copy
 
-struct MoveSheet: View {
+/// Picks where to move or copy items to, one folder at a time like the Files app. It opens in
+/// `start`, with the folders above it to go back to.
+struct PlaceSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let items: [FileItem]
-    let moveTo: (String) -> Void
+    let copying: Bool
+    let start: String
+    let place: (String) -> Void
 
-    @State private var creating = false
+    @State private var stack: [String] = []
+    @State private var creatingIn: String?
     @State private var folderName = ""
-    @State private var folders: [String] = []
 
+    /// A folder can't go inside itself, so those folders can't be opened here.
     private func allowed(_ folder: String) -> Bool {
-        !items.contains { $0.isDirectory && (folder == $0.rel || folder.hasPrefix($0.rel + "/")) }
+        !items.contains { $0.isDirectory && AppModel.contains($0.rel, folder) }
+    }
+
+    private var prompt: String {
+        let verb = copying ? "Copy" : "Move"
+        return items.count == 1 ? "\(verb) \"\(items[0].name)\"" : "\(verb) \(items.count) Items"
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(folders.filter(allowed), id: \.self) { folder in
-                    Button { moveTo(folder) } label: {
-                        Label((folder as NSString).lastPathComponent, systemImage: "folder")
-                            .padding(.leading, CGFloat(folder.filter { $0 == "/" }.count) * 18)
-                    }
+        NavigationStack(path: $stack) {
+            level("")
+                .navigationDestination(for: String.self) { level($0) }
+        }
+        .onAppear {
+            let parts = start.split(separator: "/").map(String.init)
+            stack = Array(parts.indices.map { parts[...$0].joined(separator: "/") }.prefix(while: allowed))
+        }
+        .alert("New Folder", isPresented: Binding(get: { creatingIn != nil }, set: { if !$0 { creatingIn = nil } })) {
+            TextField("Name", text: $folderName)
+            Button("Create") {
+                if let parent = creatingIn, let rel = model.createFolder(named: folderName, in: parent) {
+                    stack.append(rel)
+                }
+                folderName = ""
+            }
+            Button("Cancel", role: .cancel) { folderName = "" }
+        }
+    }
+
+    private func level(_ folder: String) -> some View {
+        let _ = model.revision
+        let entries = sortItems(model.entries(in: folder), by: .name, ascending: true, foldersFirst: true)
+        let alreadyHere = !copying && items.allSatisfy { $0.folder == folder }
+        return List {
+            ForEach(entries) { item in
+                if item.isDirectory && allowed(item.rel) {
+                    NavigationLink(value: item.rel) { entry(item) }
+                } else {
+                    entry(item).opacity(0.4)
                 }
             }
-            .navigationTitle(items.count == 1 ? "Move \"\(items[0].name)\"" : "Move \(items.count) Items")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { creating = true } label: { Label("New Folder", systemImage: "folder.badge.plus") }
-                }
+        }
+        .overlay {
+            if entries.isEmpty { ContentUnavailableView("Empty Folder", systemImage: "folder") }
+        }
+        .navigationTitle(folder.isEmpty ? "Ferry" : (folder as NSString).lastPathComponent)
+        .navigationSubtitle(prompt)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                if folder.isEmpty { Button("Cancel", role: .cancel) { dismiss() } }
             }
-            .alert("New Folder", isPresented: $creating) {
-                TextField("Name", text: $folderName)
-                Button("Create") {
-                    if model.createFolder(named: folderName, in: "") != nil { folders = model.allFolders() }
-                    folderName = ""
-                }
-                Button("Cancel", role: .cancel) { folderName = "" }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button { creatingIn = folder } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                if !folder.isEmpty { Button("Cancel", role: .cancel) { dismiss() } }
             }
-            .onAppear { folders = model.allFolders() }
+        }
+        .safeAreaInset(edge: .bottom) {
+            Button { place(folder) } label: {
+                Text(copying ? "Copy Here" : "Move Here")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(alreadyHere)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func entry(_ item: FileItem) -> some View {
+        HStack(spacing: 12) {
+            FileIcon(kind: item.kind, size: 30)
+            Text(item.name).lineLimit(1)
         }
     }
 }

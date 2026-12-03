@@ -23,7 +23,13 @@ struct FolderView: View {
     @State private var previewURL: URL?
     @State private var renaming: FileItem?
     @State private var newName = ""
-    @State private var moving: [FileItem] = []
+    @State private var placing: Placement?
+    @State private var undo: UndoMove?
+    /// The folder (or breadcrumb) a drag is over, and the timer that opens it.
+    @State private var dropTarget: String?
+    @State private var springTask: Task<Void, Never>?
+    @State private var swipe: SwipeSelect?
+    @State private var frames = FrameBox()
     @State private var info: FileItem?
     @State private var conflict: ConflictPair?
     @State private var showSettings = false
@@ -108,11 +114,15 @@ struct FolderView: View {
 
     private var withSheets: some View {
         withAlerts
-        .sheet(isPresented: Binding(get: { !moving.isEmpty }, set: { if !$0 { moving = [] } })) {
-            MoveSheet(items: moving) { folder in
-                model.move(moving, to: folder)
-                moving = []
-                endSelection()
+        .sheet(item: $placing) { placement in
+            PlaceSheet(items: placement.items, copying: placement.copying, start: path) { folder in
+                placing = nil
+                if placement.copying {
+                    model.copy(placement.items, to: folder)
+                    endSelection()
+                } else {
+                    moveItems(placement.items, to: folder)
+                }
             }
         }
         .sheet(item: $info) { FileInfoSheet(item: $0) }
@@ -151,6 +161,17 @@ struct FolderView: View {
     private func endSelection() {
         selecting = false
         selection = []
+        swipe = nil
+    }
+
+    /// Moves items and offers to undo it.
+    private func moveItems(_ moving: [FileItem], to folder: String) {
+        let records = model.move(moving, to: folder)
+        endSelection()
+        guard !records.isEmpty else { return }
+        let what = records.count == 1 ? "\"\((records[0].to as NSString).lastPathComponent)\"" : "\(records.count) items"
+        let place = folder.isEmpty ? "Ferry" : (folder as NSString).lastPathComponent
+        withAnimation(.snappy) { undo = UndoMove(text: "Moved \(what) to \(place)", records: records) }
     }
 
     /// Opens a folder (or goes back up) without leaving the screen.
@@ -159,6 +180,8 @@ struct FolderView: View {
         goingDeeper = folder.count > path.count
         search = ""
         endSelection()
+        springTask?.cancel()
+        dropTarget = nil
         withAnimation(.snappy(duration: 0.3)) {
             path = folder
             load()
@@ -290,10 +313,14 @@ struct FolderView: View {
                 .font(.subheadline.weight(.semibold))
                 .padding(.horizontal, 12)
                 .frame(height: 34)
-                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .background(dropTarget == "‹" ? Color.ferry.opacity(0.2) : Color(.secondarySystemGroupedBackground),
+                            in: Capsule())
             }
             .buttonStyle(.plain)
             .foregroundStyle(Color.ferry)
+            .dropDestination(for: DraggedItems.self) { dragged, _ in
+                drop(dragged, into: (path as NSString).deletingLastPathComponent)
+            } isTargeted: { hover("‹", $0, opens: false) }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     crumb("Ferry", to: "")
@@ -321,15 +348,35 @@ struct FolderView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Color.ferry)
             .lineLimit(1)
+            .padding(.horizontal, 4)
+            .background(dropTarget == "›" + folder ? Color.ferry.opacity(0.2) : .clear, in: Capsule())
+            .dropDestination(for: DraggedItems.self) { dragged, _ in drop(dragged, into: folder) } isTargeted: {
+                hover("›" + folder, $0, opens: false)
+            }
     }
 
     private var listHeader: some View {
         HStack {
-            Text(countText)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Button(selecting ? "Done" : "Select") {
-                withAnimation { selecting ? endSelection() : (selecting = true) }
+            if selecting {
+                Button(allSelected ? "Deselect All" : "Select All") {
+                    selection = allSelected ? [] : Set(selectable.map(\.id))
+                }
+                .disabled(selectable.isEmpty)
+                Spacer()
+                Button("Done") { withAnimation { endSelection() } }
+            } else {
+                Text(countText)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Select") { withAnimation { selecting = true } }
+            }
+        }
+        .overlay {
+            if selecting {
+                Text(selection.isEmpty ? "Select Items" : "\(selection.count) Selected")
+                    .fontWeight(.semibold)
+                    .contentTransition(.numericText())
+                    .animation(.snappy, value: selection.count)
             }
         }
         .font(.subheadline)
@@ -365,6 +412,7 @@ struct FolderView: View {
                 .transition(listTransition)
             }
             .padding(.bottom, 16)
+            .coordinateSpace(.named(Self.itemSpace))
         }
         .background(Color(.systemGroupedBackground))
     }
@@ -383,6 +431,10 @@ struct FolderView: View {
                 .foregroundStyle(selected ? Color.ferry : Color.secondary)
                 .opacity(item.isRemote ? 0.3 : 1)
                 .accessibilityHidden(true)
+                .padding(12)
+                .contentShape(Rectangle())
+                .highPriorityGesture(swipeSelect(from: item))
+                .padding(-12)
         }
     }
 
@@ -402,8 +454,15 @@ struct FolderView: View {
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22, style: .continuous))
         .contentShape(Rectangle())
         content
+            .background(dropTarget == item.rel ? Color.ferry.opacity(0.15) : .clear)
             .onTapGesture { if item.isDirectory && !selecting { go(to: item.rel) } else { open(item) } }
+            .modifier(DragAndDrop(item: item, payload: dragPayload(for: item), count: dragCount(for: item),
+                                  onDrop: { drop($0, into: item.rel) },
+                                  onHover: { hover(item.rel, $0, opens: true) }))
             .contextMenu { menu(for: item) }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.itemSpace)) } action: {
+                frames.rects[item.id] = $0
+            }
     }
 
     private func fileRow(_ item: FileItem) -> FileRow {
@@ -439,6 +498,7 @@ struct FolderView: View {
                 .transition(listTransition)
             }
             .padding(.bottom, 16)
+            .coordinateSpace(.named(Self.itemSpace))
         }
         .background(Color(.systemGroupedBackground))
     }
@@ -455,6 +515,8 @@ struct FolderView: View {
                             .foregroundStyle(selected ? Color.ferry : .white)
                             .shadow(radius: 2)
                             .padding(6)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(swipeSelect(from: item))
                     } else if let label = isUnresolved(item) ? SyncLabel.conflict : model.recentActivity(for: item.rel)?.label {
                         SyncBadge(label: label).padding(6)
                     }
@@ -481,7 +543,15 @@ struct FolderView: View {
         }
         Button { if item.isDirectory && !selecting { go(to: item.rel) } else { open(item) } } label: { cell }
             .buttonStyle(.plain)
-        .contextMenu { menu(for: item) }
+            .background(dropTarget == item.rel ? Color.ferry.opacity(0.15) : .clear,
+                        in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .modifier(DragAndDrop(item: item, payload: dragPayload(for: item), count: dragCount(for: item),
+                                  onDrop: { drop($0, into: item.rel) },
+                                  onHover: { hover(item.rel, $0, opens: true) }))
+            .contextMenu { menu(for: item) }
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.itemSpace)) } action: {
+                frames.rects[item.id] = $0
+            }
     }
 
     private var emptyState: some View {
@@ -571,6 +641,15 @@ struct FolderView: View {
 
     @ViewBuilder
     private func localMenu(for item: FileItem) -> some View {
+        if !selecting {
+            Button {
+                withAnimation {
+                    selecting = true
+                    selection = [item.id]
+                }
+            } label: { Label("Select", systemImage: "checkmark.circle") }
+            Divider()
+        }
         pauseButton(for: item)
         if !item.isDirectory {
             Button { previewURL = item.url } label: { Label("Quick Look", systemImage: "eye") }
@@ -580,7 +659,10 @@ struct FolderView: View {
             newName = item.name
             renaming = item
         } label: { Label("Rename", systemImage: "pencil") }
-        Button { moving = [item] } label: { Label("Move to Folder", systemImage: "folder") }
+        Button { placing = Placement(items: [item], copying: false) } label: { Label("Move…", systemImage: "folder") }
+        Button { placing = Placement(items: [item], copying: true) } label: {
+            Label("Copy…", systemImage: "doc.on.doc")
+        }
         Button { model.duplicate(item) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
         Button { info = item } label: { Label("Info", systemImage: "info.circle") }
         Divider()
@@ -599,6 +681,37 @@ struct FolderView: View {
     // MARK: - bottom bar
 
     private var bottomBar: some View {
+        VStack(spacing: 10) {
+            if let undo { undoBanner(undo) }
+            buttonBar
+        }
+        .padding(.bottom, 8)
+    }
+
+    private func undoBanner(_ u: UndoMove) -> some View {
+        HStack(spacing: 12) {
+            Text(u.text).lineLimit(1)
+            Spacer(minLength: 0)
+            Button("Undo") {
+                model.undoMoves(u.records)
+                withAnimation(.snappy) { undo = nil }
+            }
+            .fontWeight(.semibold)
+            .foregroundStyle(Color.ferry)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 18)
+        .frame(height: 46)
+        .glassEffect(.regular, in: .capsule)
+        .padding(.horizontal, 20)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .task(id: u.id) {
+            try? await Task.sleep(for: .seconds(5))
+            if undo?.id == u.id { withAnimation(.snappy) { undo = nil } }
+        }
+    }
+
+    private var buttonBar: some View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
                 if selecting {
@@ -622,7 +735,6 @@ struct FolderView: View {
                 }
             }
         }
-        .padding(.bottom, 8)
     }
 
     private func barLabel(_ text: String, _ symbol: String, spinning: Bool = false) -> some View {
@@ -661,8 +773,12 @@ struct FolderView: View {
                 Label("Share", systemImage: "square.and.arrow.up").frame(height: 44).padding(.horizontal, 10)
             }
             .disabled(files.isEmpty)
-            Button { moving = chosen } label: {
+            Button { placing = Placement(items: chosen, copying: false) } label: {
                 Label("Move", systemImage: "folder").frame(height: 44).padding(.horizontal, 10)
+            }
+            .disabled(chosen.isEmpty)
+            Button { placing = Placement(items: chosen, copying: true) } label: {
+                Label("Copy", systemImage: "doc.on.doc").frame(height: 44).padding(.horizontal, 10)
             }
             .disabled(chosen.isEmpty)
             Button(role: .destructive) {
@@ -676,6 +792,80 @@ struct FolderView: View {
         .labelStyle(.titleAndIcon)
         .padding(.horizontal, 8)
         .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    // MARK: - swipe to select, drag and drop
+
+    private static let itemSpace = "items"
+
+    /// What can be ticked: everything here except files still on the PC.
+    private var selectable: [FileItem] { items.filter { !$0.isRemote } }
+    private var allSelected: Bool { !selectable.isEmpty && selectable.allSatisfy { selection.contains($0.id) } }
+
+    /// Dragging across the circles ticks (or unticks, if it started on a ticked one) every item
+    /// between where it started and where the finger is, like Photos.
+    private func swipeSelect(from item: FileItem) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.itemSpace))
+            .onChanged { value in
+                let order = selectable
+                guard let start = order.firstIndex(where: { $0.id == item.id }) else { return }
+                if swipe == nil {
+                    swipe = SwipeSelect(base: selection, adding: !selection.contains(item.id), last: start)
+                }
+                guard var s = swipe else { return }
+                s.last = index(at: value.location, in: order) ?? s.last
+                swipe = s
+                var next = s.base
+                for i in min(start, s.last)...max(start, s.last) {
+                    if s.adding { next.insert(order[i].id) } else { next.remove(order[i].id) }
+                }
+                if next != selection { selection = next }
+            }
+            .onEnded { _ in swipe = nil }
+    }
+
+    /// The item under a point: the one it's in, or in the list, the row at that height.
+    private func index(at point: CGPoint, in order: [FileItem]) -> Int? {
+        if let i = order.firstIndex(where: { frames.rects[$0.id]?.contains(point) == true }) { return i }
+        guard !gridView else { return nil }
+        return order.firstIndex { frames.rects[$0.id].map { point.y >= $0.minY && point.y <= $0.maxY } ?? false }
+    }
+
+    /// A ticked item carries the whole selection with it; anything else goes on its own.
+    private func dragPayload(for item: FileItem) -> DraggedItems {
+        DraggedItems(paths: selecting && selection.contains(item.id) ? selectedItems.map(\.rel) : [item.rel])
+    }
+
+    private func dragCount(for item: FileItem) -> Int {
+        selecting && selection.contains(item.id) ? selection.count : 1
+    }
+
+    private func drop(_ dragged: [DraggedItems], into folder: String) -> Bool {
+        springTask?.cancel()
+        dropTarget = nil
+        let moving = model.items(at: dragged.flatMap(\.paths))
+            .filter { $0.folder != folder && !($0.isDirectory && AppModel.contains($0.rel, folder)) }
+        guard !moving.isEmpty else { return false }
+        moveItems(moving, to: folder)
+        return true
+    }
+
+    /// Highlights what a drag is over. Holding over a folder for a moment opens it.
+    private func hover(_ target: String, _ over: Bool, opens: Bool) {
+        if over {
+            guard dropTarget != target else { return }
+            springTask?.cancel()
+            dropTarget = target
+            guard opens else { return }
+            springTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, dropTarget == target else { return }
+                go(to: target)
+            }
+        } else if dropTarget == target {
+            springTask?.cancel()
+            dropTarget = nil
+        }
     }
 
     // MARK: - importing
@@ -731,5 +921,74 @@ struct FilterChip: View {
                             in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Where the move/copy sheet was opened for.
+struct Placement: Identifiable {
+    let id = UUID()
+    let items: [FileItem]
+    let copying: Bool
+}
+
+/// The last move, kept for a few seconds so it can be undone.
+struct UndoMove: Identifiable {
+    let id = UUID()
+    let text: String
+    let records: [MoveRecord]
+}
+
+/// A swipe across the circles: the selection it started from, and whether it ticks or unticks.
+struct SwipeSelect {
+    let base: Set<String>
+    let adding: Bool
+    var last: Int
+}
+
+/// Where each row or cell sits, for swipe-to-select. A plain class, so filling it in doesn't
+/// redraw the screen.
+final class FrameBox {
+    var rects: [String: CGRect] = [:]
+}
+
+/// Lets local items be dragged, and folders take drops.
+struct DragAndDrop: ViewModifier {
+    let item: FileItem
+    let payload: DraggedItems
+    let count: Int
+    let onDrop: ([DraggedItems]) -> Bool
+    let onHover: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        if item.isRemote {
+            content
+        } else if item.isDirectory {
+            content
+                .draggable(payload) { preview }
+                .dropDestination(for: DraggedItems.self) { dragged, _ in onDrop(dragged) } isTargeted: { onHover($0) }
+        } else {
+            content.draggable(payload) { preview }
+        }
+    }
+
+    private var preview: some View {
+        HStack(spacing: 10) {
+            FileIcon(kind: item.kind, size: 32)
+            Text(item.name).font(.subheadline).lineLimit(1)
+        }
+        .padding(10)
+        .frame(maxWidth: 240, alignment: .leading)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(alignment: .topTrailing) {
+            if count > 1 {
+                Text("\(count)")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .frame(minWidth: 22, minHeight: 22)
+                    .background(.red, in: Capsule())
+                    .offset(x: 8, y: -8)
+            }
+        }
     }
 }

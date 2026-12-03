@@ -48,6 +48,19 @@
 	<array>
 		<string>dev.pctransfer.app.refresh</string>
 	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>dev.pctransfer.app.items</string>
+			<key>UTTypeDescription</key>
+			<string>Ferry items</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

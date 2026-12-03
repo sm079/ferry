@@ -1,3 +1,4 @@
+import CoreTransferable
 import Foundation
 import UniformTypeIdentifiers
 
@@ -194,6 +195,25 @@ struct FileItem: Identifiable, Hashable {
     var id: String { rel }
     var name: String { url.lastPathComponent }
     var folder: String { rel.contains("/") ? String(rel[..<rel.lastIndex(of: "/")!]) : "" }
+}
+
+/// Where a moved item went, kept so the move can be undone.
+struct MoveRecord: Hashable {
+    let from: String
+    let to: String
+}
+
+/// Files and folders dragged within Ferry, by path.
+struct DraggedItems: Codable, Transferable {
+    let paths: [String]
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .ferryItems)
+    }
+}
+
+extension UTType {
+    static let ferryItems = UTType(exportedAs: "dev.pctransfer.app.items")
 }
 
 func sortItems(_ items: [FileItem], by key: SortKey, ascending: Bool, foldersFirst: Bool) -> [FileItem] {

@@ -306,17 +306,6 @@ final class AppModel {
                         kind: FileKind(url: u, isDirectory: false), isRemote: true)
     }
 
-    /// Every folder, for "Move to Folder".
-    func allFolders() -> [String] {
-        guard let e = FileManager.default.enumerator(
-            at: docs, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return [] }
-        var out: [String] = []
-        for case let url as URL in e where (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            out.append(rel(of: url))
-        }
-        return out.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
     func activity(for rel: String) -> Activity? { saved.activity[rel] }
 
     /// A recent badge worth showing ("To PC", "Moved"...), or nil once it's old.
@@ -1226,26 +1215,77 @@ final class AppModel {
         Task { await sync() }
     }
 
-    func move(_ items: [FileItem], to folder: String) {
-        for item in items where item.folder != folder {
-            if item.isDirectory && (folder == item.rel || folder.hasPrefix(item.rel + "/")) { continue }
+    /// Moves items into `folder` and says where each one went, so the move can be undone.
+    @discardableResult
+    func move(_ items: [FileItem], to folder: String) -> [MoveRecord] {
+        var done: [MoveRecord] = []
+        for item in items where item.folder != folder && !item.isRemote {
+            if item.isDirectory && Self.contains(item.rel, folder) { continue }
             let newRel = join(folder, freeName(item.name, in: folder))
-            do { try relocate(item, to: newRel) } catch { alert = "Couldn't move \(item.name): \(error.localizedDescription)" }
+            do {
+                try relocate(item, to: newRel)
+                done.append(MoveRecord(from: item.rel, to: newRel))
+            } catch {
+                alert = "Couldn't move \(item.name): \(error.localizedDescription)"
+            }
+        }
+        touched()
+        Task { await sync() }
+        return done
+    }
+
+    /// Puts moved items back where they were, unless something else has taken their place.
+    func undoMoves(_ records: [MoveRecord]) {
+        let fm = FileManager.default
+        for record in records.reversed() {
+            guard let item = item(at: url(for: record.to)),
+                  !fm.fileExists(atPath: url(for: record.from).path) else { continue }
+            do { try relocate(item, to: record.from) } catch {
+                alert = "Couldn't put back \(item.name): \(error.localizedDescription)"
+            }
         }
         touched()
         Task { await sync() }
     }
 
-    func duplicate(_ item: FileItem) {
-        let ext = (item.name as NSString).pathExtension
-        let stem = (item.name as NSString).deletingPathExtension
-        let base = ext.isEmpty || item.isDirectory ? "\(item.name) copy" : "\(stem) copy.\(ext)"
-        let dest = join(item.folder, freeName(base, in: item.folder))
-        do { try FileManager.default.copyItem(at: item.url, to: url(for: dest)) } catch {
-            alert = "Couldn't duplicate: \(error.localizedDescription)"
+    /// Copies items into `folder`. The copies reach the PC as new files.
+    func copy(_ items: [FileItem], to folder: String) {
+        let fm = FileManager.default
+        for item in items where !item.isRemote {
+            if item.isDirectory && Self.contains(item.rel, folder) {
+                alert = "A folder can't be copied into itself."
+                continue
+            }
+            let dest = join(folder, freeName(item.folder == folder ? Self.copyName(item) : item.name, in: folder))
+            do { try fm.copyItem(at: item.url, to: url(for: dest)) } catch {
+                alert = "Couldn't copy \(item.name): \(error.localizedDescription)"
+            }
         }
         touched()
         Task { await sync() }
+    }
+
+    /// "Photo.jpg" -> "Photo copy.jpg", for a copy made beside the original.
+    private static func copyName(_ item: FileItem) -> String {
+        let ext = (item.name as NSString).pathExtension
+        let stem = (item.name as NSString).deletingPathExtension
+        return ext.isEmpty || item.isDirectory ? "\(item.name) copy" : "\(stem) copy.\(ext)"
+    }
+
+    /// Whether `path` is `folder` or somewhere inside it.
+    static func contains(_ folder: String, _ path: String) -> Bool {
+        path == folder || path.hasPrefix(folder + "/")
+    }
+
+    /// The local items at these paths, skipping any that have gone.
+    func items(at rels: [String]) -> [FileItem] {
+        rels.compactMap { rel in
+            FileManager.default.fileExists(atPath: url(for: rel).path) ? item(at: url(for: rel)) : nil
+        }
+    }
+
+    func duplicate(_ item: FileItem) {
+        copy([item], to: item.folder)
     }
 
     func createFolder(named name: String, in folder: String) -> String? {
