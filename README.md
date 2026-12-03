@@ -95,3 +95,9 @@ cd ios && bash build.sh        # unsigned build/Ferry.ipa (Linux, WSL or macOS),
 ```
 
 `ios/build.sh` uses [xtool](https://github.com/xtool-org/xtool).
+
+## License
+
+Ferry is free software under the [GNU General Public License v3.0](LICENSE) or
+any later version. You may use, change and share it; if you share a changed
+version, it must stay under the same license, with its source available.
