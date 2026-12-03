@@ -8,7 +8,7 @@ struct FolderSetupView: View {
     @State private var candidate: URL?
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
                 hero
                 reasons.padding(.top, 22)
